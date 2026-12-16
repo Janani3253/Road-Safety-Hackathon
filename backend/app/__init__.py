@@ -1,0 +1,1 @@
+"""LifeLink AI backend application."""
