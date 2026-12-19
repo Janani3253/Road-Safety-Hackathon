@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type {
   CoordinationOverview,
+  Hospital,
   Incident,
   RescueMatchingResponse,
   VictimAssessment,
@@ -10,6 +11,7 @@ import {
   assignAmbulance,
   fetchAssessments,
   fetchCoordination,
+  fetchHospitals,
   fetchIncident,
   fetchIncidents,
   fetchRescueMatching,
@@ -39,7 +41,10 @@ export function IncidentsPage() {
   const [coordination, setCoordination] = useState<CoordinationOverview | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [wsConnected, setWsConnected] = useState(false);
   const [requestNotes, setRequestNotes] = useState("");
+  const [hospitals, setHospitals] = useState<Hospital[]>([]);
+  const [manualHospitalId, setManualHospitalId] = useState("");
   const incidentsRefreshInProgress = useRef(false);
   const selectedRefreshInProgress = useRef(false);
   const selectedIdRef = useRef(selectedId);
@@ -54,7 +59,14 @@ export function IncidentsPage() {
     try {
       const result = await fetchIncidents();
       setIncidents(result.items);
-      setSelectedId((current) => current ?? result.items[0]?.id ?? null);
+      setSelectedId((current) => {
+        const nextId = current ?? result.items[0]?.id ?? null;
+        if (nextId !== null) {
+          const matched = result.items.find((item) => item.id === nextId);
+          if (matched) setIncident(matched);
+        }
+        return nextId;
+      });
       setError("");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not load incidents");
@@ -64,35 +76,58 @@ export function IncidentsPage() {
     }
   }
 
-  async function refreshSelected(id: number) {
+  async function refreshSelected(id: number, knownIncident?: Incident | null) {
     if (selectedRefreshInProgress.current) return;
     selectedRefreshInProgress.current = true;
     try {
+      const detailPromise = knownIncident
+        ? Promise.resolve(knownIncident)
+        : fetchIncident(id);
       const [detail, assessmentList, coordinationData] = await Promise.all([
-        fetchIncident(id),
+        detailPromise,
         fetchAssessments(id),
         fetchCoordination(id),
       ]);
+      if (selectedIdRef.current !== id) return;
       setIncident(detail);
       setAssessments(assessmentList);
       setCoordination(coordinationData);
       setError("");
 
-      try {
-        setMatching(await fetchRescueMatching(id));
-        setMatchingError("");
-      } catch (caught) {
+      if (
+        detail.verification_status !== "confirmed" ||
+        detail.status === "completed" ||
+        detail.status === "cancelled"
+      ) {
         setMatching(null);
         setMatchingError(
-          caught instanceof ApiError && caught.status === 409
+          detail.verification_status !== "confirmed"
             ? "Recommendations are available only for confirmed, active incidents."
-            : caught instanceof Error
-              ? caught.message
-              : "Could not load recommendations.",
+            : "",
         );
+      } else {
+        try {
+          const rec = await fetchRescueMatching(id);
+          if (selectedIdRef.current === id) {
+            setMatching(rec);
+            setMatchingError("");
+          }
+        } catch (caught) {
+          if (selectedIdRef.current !== id) return;
+          setMatching(null);
+          setMatchingError(
+            caught instanceof ApiError && caught.status === 409
+              ? "Recommendations are available only for confirmed, active incidents."
+              : caught instanceof Error
+                ? caught.message
+                : "Could not load recommendations.",
+          );
+        }
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not load incident");
+      if (selectedIdRef.current === id) {
+        setError(caught instanceof Error ? caught.message : "Could not load incident");
+      }
     } finally {
       selectedRefreshInProgress.current = false;
     }
@@ -103,20 +138,40 @@ export function IncidentsPage() {
   }, [selectedId]);
 
   useEffect(() => {
+    if (actorId === null) return;
+    void fetchHospitals()
+      .then((items) => setHospitals(items))
+      .catch(() => {
+        // Non-blocking: manual selector falls back to empty if hospital directory fails.
+      });
+  }, [actorId]);
+
+  useEffect(() => {
     void refreshIncidents();
-    const interval = window.setInterval(() => void refreshIncidents(), 5000);
+    const interval = window.setInterval(
+      () => void refreshIncidents(),
+      wsConnected ? 30000 : 5000,
+    );
     return () => window.clearInterval(interval);
-  }, []);
+  }, [wsConnected]);
 
   useEffect(() => {
     if (selectedId === null) return;
-    void refreshSelected(selectedId);
+    const cached = incidents.find((item) => item.id === selectedId) ?? null;
+    if (cached) {
+      setIncident(cached);
+    }
+    setAssessments([]);
+    setCoordination(null);
+    setMatching(null);
+    setMatchingError("");
+    void refreshSelected(selectedId, cached);
     const interval = window.setInterval(
       () => void refreshSelected(selectedId),
-      5000,
+      wsConnected ? 30000 : 5000,
     );
     return () => window.clearInterval(interval);
-  }, [selectedId]);
+  }, [selectedId, wsConnected]);
 
   useEffect(() => {
     const token = auth.token;
@@ -131,12 +186,14 @@ export function IncidentsPage() {
     const connect = () => {
       if (stopped) return;
       socket = new WebSocket(`${base}/api/v1/ws`, [`bearer.${token}`]);
+      socket.onopen = () => setWsConnected(true);
       socket.onmessage = () => {
         void refreshIncidents();
         const selected = selectedIdRef.current;
         if (selected !== null) void refreshSelected(selected);
       };
       socket.onclose = () => {
+        setWsConnected(false);
         if (!stopped) reconnect = window.setTimeout(connect, 3000);
       };
       socket.onerror = () => socket?.close();
@@ -144,6 +201,7 @@ export function IncidentsPage() {
     connect();
     return () => {
       stopped = true;
+      setWsConnected(false);
       if (reconnect !== null) window.clearTimeout(reconnect);
       socket?.close();
     };
@@ -160,6 +218,15 @@ export function IncidentsPage() {
 
   const latestAssessment = assessments[0] ?? null;
   const activeAssignment = coordination?.assignments[0] ?? null;
+  const requestedHospitalIds = new Set(
+    (coordination?.hospital_requests ?? []).map((request) => request.hospital_id),
+  );
+  const eligibleManualHospitals = hospitals.filter(
+    (hospital) =>
+      hospital.status === "active" &&
+      hospital.is_verified &&
+      !requestedHospitalIds.has(hospital.id),
+  );
 
   return (
     <div className="live-layout">
@@ -186,7 +253,7 @@ export function IncidentsPage() {
               onClick={() => setSelectedId(item.id)}
             >
               <span className={`severity severity--${item.severity}`}>{item.severity}</span>
-              <span><strong>INC-{item.id}</strong><small>{item.location_description ?? "Location not recorded"}</small></span>
+              <span><strong>INC-{item.id}</strong><small>{item.location_description ?? (item.latitude != null && item.longitude != null ? `${item.latitude.toFixed(5)}, ${item.longitude.toFixed(5)}` : "Location not recorded")}</small></span>
               <span className="incident-state">
                 {item.auto_escalated_at ? "auto-escalated" : item.verification_status}
               </span>
@@ -217,15 +284,33 @@ export function IncidentsPage() {
               <div>
                 <h3>Operational data</h3>
                 <dl className="detail-list">
+                  <div><dt>Incident ID</dt><dd>INC-{incident.id}</dd></div>
                   <div><dt>Status</dt><dd>{incident.status}</dd></div>
                   <div><dt>Severity</dt><dd>{incident.severity}</dd></div>
                   <div><dt>Victims</dt><dd>{incident.victim_count}</dd></div>
                   <div><dt>Source</dt><dd>{incident.detection_source}</dd></div>
                   <div><dt>Reported</dt><dd>{new Date(incident.reported_at).toLocaleString()}</dd></div>
+                  <div><dt>GPS coordinates</dt><dd>{incident.latitude !== null && incident.longitude !== null ? `${incident.latitude.toFixed(5)}, ${incident.longitude.toFixed(5)}` : "Not recorded"}</dd></div>
+                  {incident.location_description ? (
+                    <div><dt>Location</dt><dd>{incident.location_description}</dd></div>
+                  ) : null}
                   {incident.auto_escalated_at ? (
                     <div><dt>Escalation</dt><dd>Automatically escalated after no response at {new Date(incident.auto_escalated_at).toLocaleString()}</dd></div>
                   ) : null}
                 </dl>
+                <h3>Victim &amp; emergency contact</h3>
+                {incident.reporter ? (
+                  <dl className="detail-list">
+                    <div><dt>Victim name</dt><dd>{incident.reporter.full_name}</dd></div>
+                    <div><dt>Victim phone</dt><dd>{incident.reporter.phone_number ?? "Not provided"}</dd></div>
+                    <div><dt>Victim email</dt><dd>{incident.reporter.email}</dd></div>
+                    <div><dt>Emergency contact</dt><dd>{incident.reporter.emergency_contact_name ?? "Not provided"}</dd></div>
+                    <div><dt>Relationship</dt><dd>{incident.reporter.emergency_contact_relationship ?? "Not provided"}</dd></div>
+                    <div><dt>Emergency phone</dt><dd>{incident.reporter.emergency_contact_phone ?? "Not provided"}</dd></div>
+                  </dl>
+                ) : (
+                  <p className="inline-status">No reporter or emergency contact details recorded.</p>
+                )}
                 {latestAssessment ? (
                   <>
                     <h3>Latest victim assessment</h3>
@@ -369,19 +454,74 @@ export function IncidentsPage() {
                     })()}
                   </article>
                 ))}
-                {actorId !== null && (matching?.hospital_recommendations.length ?? 0) > 0 ? (
-                  <label className="request-notes-field">
-                    Dispatcher note for the selected request
-                    <textarea
-                      maxLength={2000}
-                      value={requestNotes}
-                      onChange={(event) => setRequestNotes(event.target.value)}
-                      placeholder="Optional context for this hospital"
-                    />
-                  </label>
-                ) : null}
                 {!matching?.hospital_recommendations.length ? <p className="inline-status">No eligible hospital recommendations.</p> : null}
                 {matchingError ? <p className="api-error" role="alert">{matchingError}</p> : null}
+                {actorId !== null && incident.verification_status === "confirmed" ? (
+                  <div className="candidate-card">
+                    <div>
+                      <strong>Manual hospital request</strong>
+                      <span>Verified hospitals</span>
+                    </div>
+                    <label className="request-notes-field">
+                      Dispatcher note for the selected request
+                      <textarea
+                        maxLength={2000}
+                        value={requestNotes}
+                        onChange={(event) => setRequestNotes(event.target.value)}
+                        placeholder="Optional context for this hospital"
+                      />
+                    </label>
+                    {eligibleManualHospitals.length > 0 ? (
+                      <>
+                        <label className="request-notes-field">
+                          Select active, verified hospital
+                          <select
+                            value={
+                              eligibleManualHospitals.some(
+                                (h) => String(h.id) === manualHospitalId,
+                              )
+                                ? manualHospitalId
+                                : String(eligibleManualHospitals[0].id)
+                            }
+                            onChange={(event) => setManualHospitalId(event.target.value)}
+                          >
+                            {eligibleManualHospitals.map((hospital) => (
+                              <option key={hospital.id} value={hospital.id}>
+                                {hospital.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetId = eligibleManualHospitals.some(
+                              (h) => String(h.id) === manualHospitalId,
+                            )
+                              ? Number(manualHospitalId)
+                              : eligibleManualHospitals[0].id;
+                            void runAction(() =>
+                              createHospitalRequest(incident.id, {
+                                hospital_id: targetId,
+                                ...(requestNotes.trim()
+                                  ? { request_notes: requestNotes.trim() }
+                                  : {}),
+                              }),
+                            );
+                          }}
+                        >
+                          Send hospital request
+                        </button>
+                      </>
+                    ) : (
+                      <p className="inline-status">
+                        {hospitals.some((h) => h.status === "active" && h.is_verified)
+                          ? "All active, verified hospitals already have a request for this incident."
+                          : "No active, verified hospitals are available. Verify a hospital in Hospital accounts first."}
+                      </p>
+                    )}
+                  </div>
+                ) : null}
               </section>
             </div>
 
@@ -408,7 +548,40 @@ export function IncidentsPage() {
                 <div className="timeline-row" key={`hospital-request-${request.id}`}>
                   <span>{new Date(request.created_at).toLocaleTimeString()}</span>
                   <strong>{request.hospital_name}</strong>
-                  <small>{request.status.replace(/_/g, " ")}{request.delivered_at ? " · acknowledged" : " · not acknowledged"}</small>
+                  <small>
+                    {request.status.replace(/_/g, " ")}
+                    {request.delivered_at ? " · acknowledged" : " · not acknowledged"}
+                    {request.response_reason ? ` · ${request.response_reason}` : ""}
+                    {request.information_request ? ` · ${request.information_request}` : ""}
+                  </small>
+                  {actorId !== null && request.status === "accepted" ? (
+                    <button
+                      type="button"
+                      disabled={activeAssignment?.hospital_id !== null && activeAssignment?.hospital_id !== undefined}
+                      onClick={() => {
+                        void runAction(() =>
+                          selectHospital(incident.id, {
+                            hospital_id: request.hospital_id,
+                            approved_by_user_id: actorId,
+                          }),
+                        );
+                      }}
+                    >
+                      Select accepted hospital
+                    </button>
+                  ) : null}
+                  {actorId !== null &&
+                  ["pending", "information_requested"].includes(request.status) ? (
+                    <button
+                      className="secondary-action"
+                      type="button"
+                      onClick={() => {
+                        void runAction(() => cancelHospitalRequest(incident.id, request.id));
+                      }}
+                    >
+                      Cancel pending request
+                    </button>
+                  ) : null}
                 </div>
               ))}
               {!coordination?.hospital_requests.length ? <p className="inline-status">No dispatcher-approved hospital requests for this incident.</p> : null}

@@ -186,8 +186,9 @@ export function createHospitalAccount(
   });
 }
 
-export function fetchHospitalApplications() {
-  return requestJson<HospitalApplication[]>("/api/v1/hospitals/applications");
+export function fetchHospitalApplications(status?: HospitalApplication["status"]) {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  return requestJson<HospitalApplication[]>(`/api/v1/hospitals/applications${query}`);
 }
 
 export function approveHospitalApplication(applicationId: number) {

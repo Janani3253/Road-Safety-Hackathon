@@ -14,6 +14,7 @@ from app.schemas.incidents import (
 from app.services.incidents import (
     IncidentConflict,
     IncidentNotFound,
+    attach_reporter_details,
     create_incident,
     get_incident,
     list_incidents,
@@ -64,7 +65,12 @@ def list_incidents_endpoint(
         limit=limit,
         offset=offset,
     )
-    return IncidentListResponse(items=items, total=total, limit=limit, offset=offset)
+    return IncidentListResponse(
+        items=attach_reporter_details(db, items),
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(
@@ -79,7 +85,10 @@ def get_incident_endpoint(
 ) -> IncidentRead:
     try:
         ensure_incident_access(db, incident_id, actor)
-        return get_incident(db, incident_id)
+        incident = get_incident(db, incident_id)
+        if actor.role in {"dispatcher", "admin"}:
+            return attach_reporter_details(db, [incident])[0]
+        return IncidentRead.model_validate(incident)
     except IncidentNotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found"

@@ -27,6 +27,7 @@ from app.schemas.hospitals import (
     HospitalRead,
     HospitalRequestRead,
 )
+from app.schemas.incidents import IncidentReporterInfo
 from app.services.coordination import CoordinationConflict, CoordinationNotFound, _incident
 from app.services.matching import _distance_km
 from app.services.persistence import PersistenceConflict, commit_session
@@ -159,24 +160,39 @@ def _latest_assessment(db: Session, incident_id: int) -> VictimAssessment | None
     )
 
 
+_UNSET = object()
+
+
 def _request_read(
     db: Session,
     request: HospitalRequest,
     hospital: Hospital,
     incident: Incident,
+    *,
+    assignment: tuple[RescueAssignment, Ambulance] | None | object = _UNSET,
+    assessment: VictimAssessment | None | object = _UNSET,
+    reporter_user: User | None | object = _UNSET,
 ) -> HospitalRequestRead:
-    assignment = db.execute(
-        select(RescueAssignment, Ambulance)
-        .join(Ambulance, Ambulance.id == RescueAssignment.ambulance_id)
-        .where(
-            RescueAssignment.incident_id == incident.id,
-            RescueAssignment.hospital_id == hospital.id,
-            RescueAssignment.status.in_(("assigned", "en_route", "arrived", "transporting")),
+    if assignment is _UNSET:
+        assignment = db.execute(
+            select(RescueAssignment, Ambulance)
+            .join(Ambulance, Ambulance.id == RescueAssignment.ambulance_id)
+            .where(
+                RescueAssignment.incident_id == incident.id,
+                RescueAssignment.hospital_id == hospital.id,
+                RescueAssignment.status.in_(("assigned", "en_route", "arrived", "transporting")),
+            )
+            .order_by(RescueAssignment.created_at.desc(), RescueAssignment.id.desc())
+            .limit(1)
+        ).first()
+    if assessment is _UNSET:
+        assessment = _latest_assessment(db, incident.id)
+    if reporter_user is _UNSET:
+        reporter_user = (
+            db.get(User, incident.reported_by_user_id)
+            if incident.reported_by_user_id is not None
+            else None
         )
-        .order_by(RescueAssignment.created_at.desc(), RescueAssignment.id.desc())
-        .limit(1)
-    ).first()
-    assessment = _latest_assessment(db, incident.id)
     assessment_summary = (
         HospitalAssessmentSummary(
             assessed_at=assessment.assessed_at,
@@ -260,6 +276,11 @@ def _request_read(
             victim_count=incident.victim_count,
             created_at=incident.created_at,
             assessment=assessment_summary,
+            reporter=(
+                IncidentReporterInfo.model_validate(reporter_user)
+                if reporter_user is not None
+                else None
+            ),
         ),
     )
 
@@ -275,7 +296,44 @@ def list_requests_for_incident(
         .where(HospitalRequest.incident_id == incident_id)
         .order_by(HospitalRequest.created_at.desc(), HospitalRequest.id.desc())
     ).all()
-    return [_request_read(db, request, hospital, incident) for request, hospital, incident in rows]
+    if not rows:
+        return []
+
+    incident = rows[0][2]
+    assessment = _latest_assessment(db, incident_id)
+    reporter_user = (
+        db.get(User, incident.reported_by_user_id)
+        if incident.reported_by_user_id is not None
+        else None
+    )
+    assignments_by_hospital: dict[int, tuple[RescueAssignment, Ambulance]] = {}
+    for assignment, ambulance in db.execute(
+        select(RescueAssignment, Ambulance)
+        .join(Ambulance, Ambulance.id == RescueAssignment.ambulance_id)
+        .where(
+            RescueAssignment.incident_id == incident_id,
+            RescueAssignment.hospital_id.is_not(None),
+            RescueAssignment.status.in_(
+                ("assigned", "en_route", "arrived", "transporting")
+            ),
+        )
+        .order_by(RescueAssignment.created_at.desc(), RescueAssignment.id.desc())
+    ):
+        if assignment.hospital_id is not None and assignment.hospital_id not in assignments_by_hospital:
+            assignments_by_hospital[assignment.hospital_id] = (assignment, ambulance)
+
+    return [
+        _request_read(
+            db,
+            request,
+            hospital,
+            row_incident,
+            assignment=assignments_by_hospital.get(hospital.id),
+            assessment=assessment,
+            reporter_user=reporter_user,
+        )
+        for request, hospital, row_incident in rows
+    ]
 
 
 def create_hospital_request(
@@ -459,8 +517,66 @@ def get_hospital_operations(
         .order_by(HospitalRequest.created_at.desc(), HospitalRequest.id.desc())
         .limit(limit)
     ).all()
+    incident_ids = {incident.id for _, incident in rows}
+    reporter_ids = {
+        incident.reported_by_user_id
+        for _, incident in rows
+        if incident.reported_by_user_id is not None
+    }
+    reporters_by_id: dict[int, User] = (
+        {
+            u.id: u
+            for u in db.scalars(select(User).where(User.id.in_(reporter_ids)))
+        }
+        if reporter_ids
+        else {}
+    )
+    assessments_by_incident: dict[int, VictimAssessment] = {}
+    if incident_ids:
+        for item in db.scalars(
+            select(VictimAssessment)
+            .where(VictimAssessment.incident_id.in_(incident_ids))
+            .order_by(
+                VictimAssessment.assessed_at.desc(),
+                VictimAssessment.id.desc(),
+            )
+        ):
+            if item.incident_id not in assessments_by_incident:
+                assessments_by_incident[item.incident_id] = item
+    assignments_by_incident: dict[int, tuple[RescueAssignment, Ambulance]] = {}
+    if incident_ids:
+        for assignment, ambulance in db.execute(
+            select(RescueAssignment, Ambulance)
+            .join(Ambulance, Ambulance.id == RescueAssignment.ambulance_id)
+            .where(
+                RescueAssignment.incident_id.in_(incident_ids),
+                RescueAssignment.hospital_id == hospital.id,
+                RescueAssignment.status.in_(
+                    ("assigned", "en_route", "arrived", "transporting")
+                ),
+            )
+            .order_by(
+                RescueAssignment.created_at.desc(),
+                RescueAssignment.id.desc(),
+            )
+        ):
+            if assignment.incident_id not in assignments_by_incident:
+                assignments_by_incident[assignment.incident_id] = (assignment, ambulance)
+
     requests = [
-        _request_read(db, request, hospital, incident)
+        _request_read(
+            db,
+            request,
+            hospital,
+            incident,
+            assignment=assignments_by_incident.get(incident.id),
+            assessment=assessments_by_incident.get(incident.id),
+            reporter_user=(
+                reporters_by_id.get(incident.reported_by_user_id)
+                if incident.reported_by_user_id is not None
+                else None
+            ),
+        )
         for request, incident in rows
     ]
     counts = dict(

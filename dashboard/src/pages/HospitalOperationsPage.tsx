@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { useAuth } from "../auth/AuthContext";
 import {
   acknowledgeHospitalRequest,
   advanceDemoTracking,
@@ -19,6 +20,7 @@ function requestStatusLabel(status: HospitalRequest["status"]) {
 }
 
 export function HospitalOperationsPage() {
+  const auth = useAuth();
   const [overview, setOverview] = useState<HospitalOperationsOverview | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -57,6 +59,35 @@ export function HospitalOperationsPage() {
     const interval = window.setInterval(() => void refresh(), 10000);
     return () => window.clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    const token = auth.token;
+    if (!token) return;
+    const base = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000")
+      .replace(/\/+$/, "")
+      .replace(/^http/, "ws");
+    let socket: WebSocket | null = null;
+    let reconnect: number | null = null;
+    let stopped = false;
+
+    const connect = () => {
+      if (stopped) return;
+      socket = new WebSocket(`${base}/api/v1/ws`, [`bearer.${token}`]);
+      socket.onmessage = () => {
+        void refresh();
+      };
+      socket.onclose = () => {
+        if (!stopped) reconnect = window.setTimeout(connect, 3000);
+      };
+      socket.onerror = () => socket?.close();
+    };
+    connect();
+    return () => {
+      stopped = true;
+      if (reconnect !== null) window.clearTimeout(reconnect);
+      socket?.close();
+    };
+  }, [auth.token]);
 
   useEffect(() => {
     if (!overview || operationsDirty) return;
@@ -298,14 +329,31 @@ export function HospitalOperationsPage() {
                         </span>
                       </div>
                       <dl className="detail-list">
+                        <div><dt>Incident ID</dt><dd>INC-{request.incident_id}</dd></div>
                         <div><dt>Incident status</dt><dd>{request.incident.status.replace(/_/g, " ")}</dd></div>
                         <div><dt>Severity</dt><dd>{request.incident.severity.toUpperCase()}</dd></div>
-                        <div><dt>Location</dt><dd>{request.incident.location_description ?? "Not recorded"}</dd></div>
+                        <div><dt>Reported</dt><dd>{new Date(request.incident.created_at).toLocaleString()}</dd></div>
+                        <div><dt>Location</dt><dd>
+                          {request.incident.location_description ??
+                            (request.incident.latitude != null && request.incident.longitude != null
+                              ? `${request.incident.latitude.toFixed(5)}, ${request.incident.longitude.toFixed(5)}`
+                              : "Location not recorded")}
+                        </dd></div>
                         <div><dt>GPS coordinates</dt><dd>
                           {request.incident.latitude == null || request.incident.longitude == null
                             ? "Not recorded"
                             : `${request.incident.latitude.toFixed(5)}, ${request.incident.longitude.toFixed(5)}`}
                         </dd></div>
+                        {request.incident.reporter ? (
+                          <>
+                            <div><dt>Victim name</dt><dd>{request.incident.reporter.full_name}</dd></div>
+                            <div><dt>Victim phone</dt><dd>{request.incident.reporter.phone_number ?? "Not provided"}</dd></div>
+                            <div><dt>Victim email</dt><dd>{request.incident.reporter.email}</dd></div>
+                            <div><dt>Emergency contact</dt><dd>{request.incident.reporter.emergency_contact_name ?? "Not provided"}</dd></div>
+                            <div><dt>Relationship</dt><dd>{request.incident.reporter.emergency_contact_relationship ?? "Not provided"}</dd></div>
+                            <div><dt>Emergency phone</dt><dd>{request.incident.reporter.emergency_contact_phone ?? "Not provided"}</dd></div>
+                          </>
+                        ) : null}
                         <div><dt>Victims reported</dt><dd>{request.incident.assessment?.total_victim_count ?? request.incident.victim_count}</dd></div>
                         {request.incident.assessment ? (
                           <>

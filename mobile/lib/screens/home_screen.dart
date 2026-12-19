@@ -509,6 +509,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
+  void _triggerManualSos() {
+    final now = DateTime.now().toUtc();
+    _onDetection(
+      DetectionEvent(
+        id: 'sos-${now.microsecondsSinceEpoch}',
+        detectedAt: now,
+        confidence: 1.0,
+        peakAcceleration: 0,
+        peakRotation: 0,
+        summary: 'Manual emergency SOS triggered by user.',
+        detectionSource: 'manual_report',
+      ),
+    );
+  }
+
   void _onDetection(
     DetectionEvent event, {
     IncidentReceipt? existingReceipt,
@@ -788,6 +803,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                 ),
                 const SizedBox(height: 14),
+                SizedBox(
+                  width: double.infinity,
+                  height: 52,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: RescueColors.red,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _alertOpen ? null : _triggerManualSos,
+                    icon: const Icon(Icons.sos_rounded),
+                    label: const Text('Trigger Emergency SOS'),
+                  ),
+                ),
+                const SizedBox(height: 10),
                 SizedBox(
                   width: double.infinity,
                   height: 52,

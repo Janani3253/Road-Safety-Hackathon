@@ -24,6 +24,7 @@ class _AuthScreenState extends State<AuthScreen> {
   final _email = TextEditingController();
   final _password = TextEditingController();
   final _emergencyName = TextEditingController();
+  final _emergencyRelationship = TextEditingController();
   final _emergencyPhone = TextEditingController();
   final _auth = AuthService();
   bool _loading = false;
@@ -38,6 +39,7 @@ class _AuthScreenState extends State<AuthScreen> {
     _email.dispose();
     _password.dispose();
     _emergencyName.dispose();
+    _emergencyRelationship.dispose();
     _emergencyPhone.dispose();
     _auth.close();
     super.dispose();
@@ -57,6 +59,7 @@ class _AuthScreenState extends State<AuthScreen> {
           email: _email.text.trim(),
           password: _password.text,
           emergencyContactName: _emergencyName.text.trim(),
+          emergencyContactRelationship: _emergencyRelationship.text.trim(),
           emergencyContactPhone: _emergencyPhone.text.trim(),
           emergencyContactConsent: _emergencyContactConsent,
         );
@@ -201,6 +204,17 @@ class _AuthScreenState extends State<AuthScreen> {
                         decoration: const InputDecoration(
                           labelText: 'Emergency contact name',
                           prefixIcon: Icon(Icons.support_agent_rounded),
+                        ),
+                        validator: _requiredValidator,
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        controller: _emergencyRelationship,
+                        textCapitalization: TextCapitalization.words,
+                        decoration: const InputDecoration(
+                          labelText: 'Emergency contact relationship',
+                          hintText: 'Parent, Spouse, Friend',
+                          prefixIcon: Icon(Icons.people_outline_rounded),
                         ),
                         validator: _requiredValidator,
                       ),

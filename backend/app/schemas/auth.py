@@ -9,6 +9,7 @@ class UserRegister(BaseModel):
     email: EmailStr
     password: str = Field(min_length=12, max_length=128)
     emergency_contact_name: str = Field(min_length=2, max_length=150)
+    emergency_contact_relationship: str | None = Field(default=None, max_length=80)
     emergency_contact_phone: str = Field(min_length=8, max_length=16)
     emergency_contact_consent: bool = False
 
@@ -27,6 +28,14 @@ class UserRegister(BaseModel):
         if not normalized:
             raise ValueError("Name is required")
         return normalized
+
+    @field_validator("emergency_contact_relationship")
+    @classmethod
+    def validate_relationship(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(value.split())
+        return normalized or None
 
     @field_validator("password")
     @classmethod
@@ -87,4 +96,5 @@ class UserRead(BaseModel):
     role: str
     is_active: bool
     hospital_id: int | None = None
+    emergency_contact_relationship: str | None = None
     emergency_contact_consent: bool = False

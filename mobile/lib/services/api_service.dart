@@ -81,7 +81,7 @@ class ApiService implements IncidentApi {
           body: jsonEncode({
             'latitude': location.latitude,
             'longitude': location.longitude,
-            'detection_source': 'mobile_sensor',
+            'detection_source': event.detectionSource,
             'client_request_id': clientRequestId,
             'notes': '${AppConfig.demoModeEnabled ? '[DEMO ONLY] ' : ''}'
                 '${event.summary} Rule-based prototype confidence: '

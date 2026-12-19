@@ -1,4 +1,6 @@
+import logging
 from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import select
@@ -42,6 +44,7 @@ from app.routers.realtime import manager
 
 
 router = APIRouter(prefix="/hospitals", tags=["hospitals"])
+logger = logging.getLogger(__name__)
 
 
 def _hospital_error(exc: Exception) -> HTTPException:
@@ -105,13 +108,18 @@ def submit_hospital_application_endpoint(
     response_model=list[HospitalApplicationRead],
 )
 def list_hospital_applications_endpoint(
+    status_filter: Literal["pending_verification", "approved", "rejected"] | None = Query(
+        default=None, alias="status"
+    ),
     limit: int = Query(default=100, ge=1, le=200),
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
 ) -> list[HospitalApplicationRead]:
+    query = select(HospitalApplication)
+    if status_filter is not None:
+        query = query.where(HospitalApplication.status == status_filter)
     applications = db.scalars(
-        select(HospitalApplication)
-        .order_by(HospitalApplication.created_at, HospitalApplication.id)
+        query.order_by(HospitalApplication.created_at, HospitalApplication.id)
         .limit(limit)
     )
     return [
@@ -204,6 +212,13 @@ def approve_hospital_application_endpoint(
             detail="Could not approve this hospital application",
         ) from None
     db.refresh(user)
+    logger.info(
+        "AUDIT hospital_application_approved application_id=%s hospital_id=%s user_id=%s reviewer_user_id=%s",
+        application.id,
+        hospital.id,
+        user.id,
+        reviewer.id,
+    )
     return UserRead.model_validate(user)
 
 
@@ -245,6 +260,11 @@ def reject_hospital_application_endpoint(
             detail="Could not reject this hospital application",
         ) from None
     db.refresh(application)
+    logger.info(
+        "AUDIT hospital_application_rejected application_id=%s reviewer_user_id=%s",
+        application.id,
+        reviewer.id,
+    )
     return HospitalApplicationRead.model_validate(application)
 
 
@@ -324,6 +344,11 @@ def create_hospital_user_endpoint(
             detail="Could not create the hospital account",
         ) from None
     db.refresh(user)
+    logger.info(
+        "AUDIT hospital_user_provisioned hospital_id=%s user_id=%s",
+        hospital.id,
+        user.id,
+    )
     return UserRead.model_validate(user)
 
 

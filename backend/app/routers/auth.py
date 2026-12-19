@@ -60,6 +60,7 @@ def register(payload: UserRegister, db: Session = Depends(get_db)) -> UserRead:
         email=str(payload.email),
         phone_number=payload.phone_number,
         emergency_contact_name=payload.emergency_contact_name,
+        emergency_contact_relationship=payload.emergency_contact_relationship,
         emergency_contact_phone=payload.emergency_contact_phone,
         emergency_contact_consent=payload.emergency_contact_consent,
         password_hash=hash_password(payload.password),

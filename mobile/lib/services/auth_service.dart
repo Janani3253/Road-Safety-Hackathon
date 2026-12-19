@@ -70,6 +70,7 @@ class AuthService {
     required String email,
     required String password,
     required String emergencyContactName,
+    String? emergencyContactRelationship,
     required String emergencyContactPhone,
     required bool emergencyContactConsent,
   }) async {
@@ -84,6 +85,10 @@ class AuthService {
             'email': email,
             'password': password,
             'emergency_contact_name': emergencyContactName,
+            if (emergencyContactRelationship != null &&
+                emergencyContactRelationship.trim().isNotEmpty)
+              'emergency_contact_relationship':
+                  emergencyContactRelationship.trim(),
             'emergency_contact_phone': emergencyContactPhone,
             'emergency_contact_consent': emergencyContactConsent,
           }),

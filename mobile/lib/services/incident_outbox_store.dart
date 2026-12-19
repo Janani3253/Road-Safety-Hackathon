@@ -42,6 +42,7 @@ class PendingIncidentReport {
           'peak_acceleration': event.peakAcceleration,
           'peak_rotation': event.peakRotation,
           'summary': event.summary,
+          'detection_source': event.detectionSource,
         },
         'reporter_scope_id': reporterScopeId,
         'location': location == null
@@ -66,6 +67,8 @@ class PendingIncidentReport {
         peakAcceleration: (event['peak_acceleration'] as num).toDouble(),
         peakRotation: (event['peak_rotation'] as num).toDouble(),
         summary: event['summary'] as String,
+        detectionSource:
+            event['detection_source'] as String? ?? 'mobile_sensor',
       ),
       reporterScopeId: json['reporter_scope_id'] as String,
       location: locationJson == null

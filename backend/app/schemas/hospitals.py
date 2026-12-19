@@ -12,6 +12,8 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas.incidents import IncidentReporterInfo
+
 
 class HospitalApplicationCreate(BaseModel):
     hospital_name: str = Field(min_length=2, max_length=180)
@@ -225,6 +227,7 @@ class HospitalIncidentSummary(BaseModel):
     victim_count: int
     created_at: datetime
     assessment: HospitalAssessmentSummary | None = None
+    reporter: IncidentReporterInfo | None = None
 
 
 class HospitalRequestCreate(BaseModel):

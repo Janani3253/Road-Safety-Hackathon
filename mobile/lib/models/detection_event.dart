@@ -41,6 +41,7 @@ class DetectionEvent {
     required this.peakAcceleration,
     required this.peakRotation,
     required this.summary,
+    this.detectionSource = 'mobile_sensor',
   });
 
   final String id;
@@ -49,6 +50,7 @@ class DetectionEvent {
   final double peakAcceleration;
   final double peakRotation;
   final String summary;
+  final String detectionSource;
 }
 
 class LocationFix {

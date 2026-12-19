@@ -11,6 +11,15 @@ export interface CurrentUser {
   hospital_id: number | null;
 }
 
+export interface IncidentReporterInfo {
+  full_name: string;
+  phone_number: string | null;
+  email: string;
+  emergency_contact_name: string | null;
+  emergency_contact_relationship: string | null;
+  emergency_contact_phone: string | null;
+}
+
 export interface Incident {
   id: number;
   status: string;
@@ -29,6 +38,7 @@ export interface Incident {
   cancelled_at: string | null;
   severity: string;
   notes: string | null;
+  reporter?: IncidentReporterInfo | null;
   created_at: string;
   updated_at: string;
 }
@@ -194,6 +204,7 @@ export interface HospitalRequestIncident {
   victim_count: number;
   created_at: string;
   assessment: HospitalAssessmentSummary | null;
+  reporter?: IncidentReporterInfo | null;
 }
 
 export interface HospitalRequest {

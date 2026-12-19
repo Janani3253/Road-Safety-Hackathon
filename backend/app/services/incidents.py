@@ -6,8 +6,16 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.incident import Incident
+from app.models.user import User
 from app.models.victim_assessment import VictimAssessment
-from app.schemas.incidents import IncidentCreate, IncidentStatus, IncidentUpdate, Severity
+from app.schemas.incidents import (
+    IncidentCreate,
+    IncidentRead,
+    IncidentReporterInfo,
+    IncidentStatus,
+    IncidentUpdate,
+    Severity,
+)
 from app.services.persistence import PersistenceConflict, commit_session
 
 STATUS_TRANSITIONS: dict[str, set[str]] = {
@@ -119,6 +127,33 @@ def list_incidents(
 
 def get_incident(db: Session, incident_id: int) -> Incident:
     return _get_incident(db, incident_id)
+
+
+def attach_reporter_details(
+    db: Session, incidents: list[Incident]
+) -> list[IncidentRead]:
+    user_ids = {
+        incident.reported_by_user_id
+        for incident in incidents
+        if incident.reported_by_user_id is not None
+    }
+    users_by_id: dict[int, User] = {}
+    if user_ids:
+        for user in db.scalars(select(User).where(User.id.in_(user_ids))):
+            users_by_id[user.id] = user
+
+    results: list[IncidentRead] = []
+    for incident in incidents:
+        read_model = IncidentRead.model_validate(incident)
+        if (
+            incident.reported_by_user_id is not None
+            and incident.reported_by_user_id in users_by_id
+        ):
+            read_model.reporter = IncidentReporterInfo.model_validate(
+                users_by_id[incident.reported_by_user_id]
+            )
+        results.append(read_model)
+    return results
 
 
 def update_incident(

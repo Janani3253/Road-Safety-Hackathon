@@ -74,6 +74,17 @@ class IncidentStatusUpdate(BaseModel):
     status: IncidentStatus
 
 
+class IncidentReporterInfo(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    full_name: str
+    phone_number: str | None = None
+    email: str
+    emergency_contact_name: str | None = None
+    emergency_contact_relationship: str | None = None
+    emergency_contact_phone: str | None = None
+
+
 class IncidentRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -94,6 +105,7 @@ class IncidentRead(BaseModel):
     cancelled_at: datetime | None
     severity: Severity
     notes: str | None
+    reporter: IncidentReporterInfo | None = None
     created_at: datetime
     updated_at: datetime
 
