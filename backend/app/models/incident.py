@@ -55,6 +55,12 @@ class Incident(Base):
             "client_request_id",
             name="uq_incidents_reporter_client_request_id",
         ),
+        CheckConstraint(
+            "response_stage IS NULL OR response_stage IN ("
+            "'accepted', 'ambulance_dispatched', 'reached_scene', "
+            "'patient_picked_up', 'reached_hospital', 'treatment_in_progress', 'resolved')",
+            name="ck_incidents_response_stage",
+        ),
         Index("idx_incidents_status_created", "status", "created_at"),
         Index(
             "idx_incidents_verification_deadline",
@@ -65,6 +71,7 @@ class Incident(Base):
         Index("idx_incidents_severity_created", "severity", "created_at"),
         Index("idx_incidents_verification_status", "verification_status"),
         Index("idx_incidents_reported_by_user_id", "reported_by_user_id"),
+        Index("idx_incidents_assigned_hospital_id", "assigned_hospital_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -117,6 +124,20 @@ class Incident(Base):
         DateTime(timezone=True)
     )
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    assigned_hospital_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "hospitals.id",
+            name="fk_incidents_assigned_hospital_id_hospitals",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+    assigned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    response_stage: Mapped[str | None] = mapped_column(String(40))
+    response_stage_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
     notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

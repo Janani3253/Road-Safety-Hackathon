@@ -2,15 +2,34 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useAuth } from "../auth/AuthContext";
 import {
+  acceptSharedIncident,
   acknowledgeHospitalRequest,
   advanceDemoTracking,
   assignHospitalAmbulance,
   createDemoAmbulance,
+  fetchHospitalMonitoring,
   fetchHospitalOperations,
+  releaseSharedIncident,
   respondToHospitalRequest,
   updateHospitalOperations,
+  updateSharedIncidentStage,
 } from "../services/api";
-import type { HospitalOperationsOverview, HospitalRequest } from "../types/api";
+import type {
+  HospitalMonitoringOverview,
+  HospitalOperationsOverview,
+  HospitalRequest,
+  HospitalResponseStage,
+} from "../types/api";
+
+const STAGE_LABELS: Record<HospitalResponseStage, string> = {
+  accepted: "Accepted",
+  ambulance_dispatched: "Ambulance Dispatched",
+  reached_scene: "Ambulance Reached Accident Location",
+  patient_picked_up: "Patient Picked Up",
+  reached_hospital: "Patient Reached Hospital",
+  treatment_in_progress: "Treatment in Progress",
+  resolved: "Resolved",
+};
 
 type Decision = "accepted" | "rejected" | "information_requested";
 type DepartmentStatus = "" | "ready" | "limited" | "unavailable";
@@ -22,7 +41,12 @@ function requestStatusLabel(status: HospitalRequest["status"]) {
 export function HospitalOperationsPage() {
   const auth = useAuth();
   const [overview, setOverview] = useState<HospitalOperationsOverview | null>(null);
+  const [monitoring, setMonitoring] = useState<HospitalMonitoringOverview | null>(null);
+  const [releaseTargetId, setReleaseTargetId] = useState<number | null>(null);
+  const [releaseReason, setReleaseReason] = useState("");
   const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [wsConnected, setWsConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [departmentStatus, setDepartmentStatus] = useState<DepartmentStatus>("");
@@ -43,8 +67,12 @@ export function HospitalOperationsPage() {
     if (refreshInProgress.current) return;
     refreshInProgress.current = true;
     try {
-      const result = await fetchHospitalOperations();
+      const [result, monitoringData] = await Promise.all([
+        fetchHospitalOperations(),
+        fetchHospitalMonitoring(),
+      ]);
       setOverview(result);
+      setMonitoring(monitoringData);
       setError("");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not load hospital requests.");
@@ -56,9 +84,12 @@ export function HospitalOperationsPage() {
 
   useEffect(() => {
     void refresh();
-    const interval = window.setInterval(() => void refresh(), 10000);
+    const interval = window.setInterval(
+      () => void refresh(),
+      wsConnected ? 30000 : 10000,
+    );
     return () => window.clearInterval(interval);
-  }, []);
+  }, [wsConnected]);
 
   useEffect(() => {
     const token = auth.token;
@@ -73,10 +104,12 @@ export function HospitalOperationsPage() {
     const connect = () => {
       if (stopped) return;
       socket = new WebSocket(`${base}/api/v1/ws`, [`bearer.${token}`]);
+      socket.onopen = () => setWsConnected(true);
       socket.onmessage = () => {
         void refresh();
       };
       socket.onclose = () => {
+        setWsConnected(false);
         if (!stopped) reconnect = window.setTimeout(connect, 3000);
       };
       socket.onerror = () => socket?.close();
@@ -84,6 +117,7 @@ export function HospitalOperationsPage() {
     connect();
     return () => {
       stopped = true;
+      setWsConnected(false);
       if (reconnect !== null) window.clearTimeout(reconnect);
       socket?.close();
     };
@@ -107,8 +141,10 @@ export function HospitalOperationsPage() {
 
   async function acknowledge(requestId: number) {
     setBusy(true);
+    setSuccess("");
     try {
       await acknowledgeHospitalRequest(requestId);
+      setSuccess("Request receipt acknowledged. You can now accept, reject, or request information.");
       await refresh();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not acknowledge this request.");
@@ -120,6 +156,7 @@ export function HospitalOperationsPage() {
   async function submitDecision() {
     if (!selectedDecision) return;
     setBusy(true);
+    setSuccess("");
     try {
       await respondToHospitalRequest(selectedDecision.requestId, {
         decision: selectedDecision.decision,
@@ -130,6 +167,7 @@ export function HospitalOperationsPage() {
           ? { information_request: decisionText.trim() }
           : {}),
       });
+      setSuccess(`Response submitted: ${selectedDecision.decision.replace(/_/g, " ")}.`);
       setSelectedDecision(null);
       setDecisionText("");
       await refresh();
@@ -198,6 +236,7 @@ export function HospitalOperationsPage() {
   async function saveOperations(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
+    setSuccess("");
     try {
       await updateHospitalOperations({
         emergency_department_status:
@@ -208,9 +247,60 @@ export function HospitalOperationsPage() {
           .filter(Boolean),
       });
       setOperationsDirty(false);
+      setSuccess("Hospital readiness and facilities updated.");
       await refresh();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not update operations.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAcceptShared(incidentId: number) {
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    try {
+      await acceptSharedIncident(incidentId);
+      setSuccess(`INC-${incidentId} accepted. Your hospital is now assigned.`);
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not accept incident.");
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStageChange(incidentId: number, stage: HospitalResponseStage) {
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    try {
+      await updateSharedIncidentStage(incidentId, stage);
+      setSuccess(`INC-${incidentId} updated to ${STAGE_LABELS[stage]}.`);
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not update status.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReleaseSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (releaseTargetId === null || releaseReason.trim().length < 3) return;
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    try {
+      await releaseSharedIncident(releaseTargetId, releaseReason.trim());
+      setSuccess(`INC-${releaseTargetId} released back to UNASSIGNED.`);
+      setReleaseTargetId(null);
+      setReleaseReason("");
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not release incident.");
     } finally {
       setBusy(false);
     }
@@ -234,6 +324,11 @@ export function HospitalOperationsPage() {
           <button type="button" onClick={() => void refresh()}>Retry</button>
         </div>
       ) : null}
+      {success ? (
+        <div className="hospital-success" role="status">
+          {success}
+        </div>
+      ) : null}
       {loading && !overview ? <p className="inline-status" role="status">Loading hospital operations…</p> : null}
       {overview ? (
         <>
@@ -250,6 +345,191 @@ export function HospitalOperationsPage() {
               </article>
             ))}
           </section>
+
+          {monitoring ? (
+            <section className="panel hospital-requests-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Live shared emergency monitor</h2>
+                  <p>
+                    {wsConnected
+                      ? "Live WebSocket updates active · fallback polling every 30 seconds"
+                      : "Auto-refreshing every 10 seconds"}{" "}
+                    · {monitoring.hospital_name}
+                  </p>
+                </div>
+                <button className="secondary-button" type="button" onClick={() => void refresh()}>
+                  Refresh
+                </button>
+              </div>
+              <section className="hospital-metrics" aria-label="Shared monitoring summary">
+                {[
+                  ["Total incidents", monitoring.summary.total_incidents, "blue"],
+                  ["Unassigned", monitoring.summary.unassigned_incidents, "red"],
+                  ["Assigned to us", monitoring.summary.assigned_to_me, "green"],
+                  ["Other hospitals", monitoring.summary.assigned_to_others, "amber"],
+                  ["Dispatched", monitoring.summary.ambulances_dispatched, "blue"],
+                  ["Resolved", monitoring.summary.resolved_incidents, "green"],
+                ].map(([label, value, tone]) => (
+                  <article className="metric-card hospital-metric" key={String(label)}>
+                    <p className="metric-label">{label}</p>
+                    <strong className="metric-value">{value}</strong>
+                    <span className={`hospital-metric-dot hospital-metric-dot--${tone}`} />
+                  </article>
+                ))}
+              </section>
+              {monitoring.incidents.length === 0 ? (
+                <p className="inline-status">No active emergency incidents reported.</p>
+              ) : (
+                <div className="hospital-request-list">
+                  {monitoring.incidents.map((item) => {
+                    const isUnassigned = item.assignment_status === "unassigned";
+                    const isMine = item.assignment_status === "assigned_to_me";
+                    const isResolved =
+                      item.response_stage === "resolved" || item.status === "completed";
+                    const assignmentLabel = isUnassigned
+                      ? "UNASSIGNED"
+                      : isResolved
+                        ? `Resolved - ${item.assigned_hospital_name ?? "Hospital"}`
+                        : `Assigned - ${item.assigned_hospital_name ?? "Hospital"}`;
+                    return (
+                      <article className="hospital-request-card" key={`shared-${item.id}`}>
+                        <div className="hospital-request-heading">
+                          <div>
+                            <p className="eyebrow">INC{String(item.id).padStart(3, "0")}</p>
+                            <h3>{item.accident_type ?? "Emergency SOS"}</h3>
+                          </div>
+                          <span
+                            className={`request-status request-status--${
+                              isUnassigned ? "rejected" : isMine ? "accepted" : "pending"
+                            }`}
+                          >
+                            {assignmentLabel}
+                          </span>
+                        </div>
+                        <dl className="detail-list">
+                          <div>
+                            <dt>Location</dt>
+                            <dd>
+                              {item.location_description ??
+                                (item.latitude != null && item.longitude != null
+                                  ? `${item.latitude.toFixed(5)}, ${item.longitude.toFixed(5)}`
+                                  : "Location not recorded")}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>GPS &amp; distance</dt>
+                            <dd>
+                              {item.latitude != null && item.longitude != null
+                                ? `${item.latitude.toFixed(5)}, ${item.longitude.toFixed(5)}`
+                                : "Not recorded"}
+                              {item.distance_km != null ? ` · ${item.distance_km.toFixed(2)} km` : ""}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Reported</dt>
+                            <dd>{new Date(item.reported_at).toLocaleString()}</dd>
+                          </div>
+                          <div>
+                            <dt>Emergency status</dt>
+                            <dd>
+                              {item.response_stage
+                                ? STAGE_LABELS[item.response_stage]
+                                : item.status.replace(/_/g, " ")}
+                            </dd>
+                          </div>
+                          {isMine && item.reporter ? (
+                            <>
+                              <div><dt>Victim name</dt><dd>{item.reporter.full_name}</dd></div>
+                              <div><dt>Victim phone</dt><dd>{item.reporter.phone_number ?? "Not provided"}</dd></div>
+                              <div><dt>Emergency contact</dt><dd>{item.reporter.emergency_contact_name ?? "Not provided"} ({item.reporter.emergency_contact_relationship ?? "—"}) · {item.reporter.emergency_contact_phone ?? "Not provided"}</dd></div>
+                            </>
+                          ) : null}
+                        </dl>
+                        {isUnassigned ? (
+                          <button
+                            className="primary-button"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleAcceptShared(item.id)}
+                          >
+                            Accept Incident &amp; Provide Ambulance
+                          </button>
+                        ) : null}
+                        {isMine && !isResolved ? (
+                          <div className="hospital-response-actions">
+                            <label>
+                              Update response stage
+                              <select
+                                disabled={busy}
+                                value={item.response_stage ?? "accepted"}
+                                onChange={(event) =>
+                                  void handleStageChange(
+                                    item.id,
+                                    event.target.value as HospitalResponseStage,
+                                  )
+                                }
+                              >
+                                {(Object.keys(STAGE_LABELS) as HospitalResponseStage[]).map(
+                                  (stageKey) => (
+                                    <option key={stageKey} value={stageKey}>
+                                      {STAGE_LABELS[stageKey]}
+                                    </option>
+                                  ),
+                                )}
+                              </select>
+                            </label>
+                            <button
+                              className="danger-button"
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setReleaseTargetId(item.id);
+                                setReleaseReason("");
+                              }}
+                            >
+                              Unable to Respond
+                            </button>
+                          </div>
+                        ) : null}
+                        {releaseTargetId === item.id ? (
+                          <form
+                            className="decision-form"
+                            onSubmit={(event) => void handleReleaseSubmit(event)}
+                          >
+                            <label>
+                              Reason for releasing INC-{item.id}
+                              <textarea
+                                required
+                                minLength={3}
+                                maxLength={1000}
+                                value={releaseReason}
+                                onChange={(event) => setReleaseReason(event.target.value)}
+                              />
+                            </label>
+                            <button
+                              className="danger-button"
+                              type="submit"
+                              disabled={busy || releaseReason.trim().length < 3}
+                            >
+                              Confirm release
+                            </button>
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              onClick={() => setReleaseTargetId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        ) : null}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : null}
 
           <section className="panel demo-tracking-panel">
             <div className="panel-heading">
@@ -306,7 +586,12 @@ export function HospitalOperationsPage() {
               <div className="panel-heading">
                 <div>
                   <h2>Incoming incident requests</h2>
-                  <p>Automatically refreshed every 10 seconds · acknowledge receipt before responding</p>
+                  <p>
+                    {wsConnected
+                      ? "Live WebSocket updates active · fallback polling every 30 seconds"
+                      : "Auto-refreshing every 10 seconds"}{" "}
+                    · acknowledge receipt before responding
+                  </p>
                 </div>
                 <button className="secondary-button" type="button" onClick={() => void refresh()}>Refresh</button>
               </div>

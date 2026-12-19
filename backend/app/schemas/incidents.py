@@ -105,6 +105,11 @@ class IncidentRead(BaseModel):
     cancelled_at: datetime | None
     severity: Severity
     notes: str | None
+    assigned_hospital_id: int | None = None
+    assigned_hospital_name: str | None = None
+    assigned_at: datetime | None = None
+    response_stage: str | None = None
+    response_stage_updated_at: datetime | None = None
     reporter: IncidentReporterInfo | None = None
     created_at: datetime
     updated_at: datetime

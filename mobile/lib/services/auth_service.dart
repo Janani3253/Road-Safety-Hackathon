@@ -164,6 +164,24 @@ class AuthService {
     return await validateSession(token) ? token : null;
   }
 
+  Future<String?> fetchUserRole(String token) async {
+    try {
+      final uri = apiUri('/api/v1/auth/me');
+      final response = await _client.get(
+        uri,
+        headers: {'authorization': 'Bearer $token'},
+      ).timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) return null;
+      final payload = jsonDecode(response.body);
+      if (payload is Map<String, dynamic> && payload['role'] is String) {
+        return payload['role'] as String;
+      }
+    } on Exception {
+      return null;
+    }
+    return null;
+  }
+
   Future<bool> validateSession(String token) async {
     final uri = apiUri('/api/v1/auth/me');
     final response = await _client.get(

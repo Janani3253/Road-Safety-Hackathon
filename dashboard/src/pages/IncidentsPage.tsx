@@ -255,7 +255,13 @@ export function IncidentsPage() {
               <span className={`severity severity--${item.severity}`}>{item.severity}</span>
               <span><strong>INC-{item.id}</strong><small>{item.location_description ?? (item.latitude != null && item.longitude != null ? `${item.latitude.toFixed(5)}, ${item.longitude.toFixed(5)}` : "Location not recorded")}</small></span>
               <span className="incident-state">
-                {item.auto_escalated_at ? "auto-escalated" : item.verification_status}
+                {item.assigned_hospital_name
+                  ? item.response_stage === "resolved" || item.status === "completed"
+                    ? `Resolved - ${item.assigned_hospital_name}`
+                    : `Assigned - ${item.assigned_hospital_name}`
+                  : item.auto_escalated_at
+                    ? "auto-escalated"
+                    : "UNASSIGNED"}
               </span>
             </button>
           ))}
@@ -286,6 +292,13 @@ export function IncidentsPage() {
                 <dl className="detail-list">
                   <div><dt>Incident ID</dt><dd>INC-{incident.id}</dd></div>
                   <div><dt>Status</dt><dd>{incident.status}</dd></div>
+                  <div><dt>Assigned hospital</dt><dd>{incident.assigned_hospital_name ?? "UNASSIGNED"}</dd></div>
+                  {incident.response_stage ? (
+                    <div><dt>Response stage</dt><dd>{incident.response_stage.replace(/_/g, " ")}</dd></div>
+                  ) : null}
+                  {incident.assigned_at ? (
+                    <div><dt>Accepted at</dt><dd>{new Date(incident.assigned_at).toLocaleString()}</dd></div>
+                  ) : null}
                   <div><dt>Severity</dt><dd>{incident.severity}</dd></div>
                   <div><dt>Victims</dt><dd>{incident.victim_count}</dd></div>
                   <div><dt>Source</dt><dd>{incident.detection_source}</dd></div>

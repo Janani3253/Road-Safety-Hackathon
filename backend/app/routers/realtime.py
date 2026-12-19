@@ -28,12 +28,15 @@ class ConnectionManager:
         message: dict,
         *,
         hospital_id: int | None = None,
+        broadcast_hospitals: bool = False,
     ) -> None:
         stale: list[WebSocket] = []
         for websocket, (_, role, linked_hospital_id) in tuple(self.active.items()):
             if role in {"admin", "dispatcher"}:
                 pass
-            elif role == "hospital" and hospital_id == linked_hospital_id:
+            elif role == "hospital" and (
+                broadcast_hospitals or hospital_id == linked_hospital_id
+            ):
                 pass
             else:
                 continue

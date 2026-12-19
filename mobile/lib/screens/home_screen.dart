@@ -21,7 +21,7 @@ import '../utils/api_url.dart';
 import '../widgets/pulse_mark.dart';
 import 'auth_screen.dart';
 import 'emergency_alert_screen.dart';
-import 'welcome_screen.dart';
+import 'registration_choice_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
@@ -989,7 +989,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       if (!mounted) return;
                       Navigator.of(context).pushAndRemoveUntil(
                         MaterialPageRoute<void>(
-                          builder: (_) => const WelcomeScreen(),
+                          builder: (_) => const RegistrationChoiceScreen(),
                         ),
                         (_) => false,
                       );

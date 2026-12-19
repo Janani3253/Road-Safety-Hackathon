@@ -6,6 +6,8 @@ import '../core/theme.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import 'home_screen.dart';
+import 'hospital_monitoring_screen.dart';
+import 'registration_choice_screen.dart';
 import '../widgets/pulse_mark.dart';
 
 class AuthScreen extends StatefulWidget {
@@ -65,12 +67,15 @@ class _AuthScreenState extends State<AuthScreen> {
         );
       }
       final result = await _auth.login(_email.text.trim(), _password.text);
+      final role = await _auth.fetchUserRole(result.accessToken);
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
-          builder: (_) => HomeScreen(
-            apiService: ApiService(accessToken: result.accessToken),
-          ),
+          builder: (_) => role == 'hospital'
+              ? HospitalMonitoringScreen(accessToken: result.accessToken)
+              : HomeScreen(
+                  apiService: ApiService(accessToken: result.accessToken),
+                ),
         ),
       );
     } on Exception catch (error) {
@@ -302,6 +307,17 @@ class _AuthScreenState extends State<AuthScreen> {
                             ? 'Already registered? Sign in'
                             : 'First time here? Create an account',
                       ),
+                    ),
+                    TextButton(
+                      onPressed: _loading
+                          ? null
+                          : () => Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      const RegistrationChoiceScreen(),
+                                ),
+                              ),
+                      child: const Text('Register as User or Hospital'),
                     ),
                   ],
                 ),

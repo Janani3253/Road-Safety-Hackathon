@@ -22,21 +22,29 @@ from app.schemas.hospitals import (
     DemoAmbulanceCreate,
     HospitalAmbulanceAssignmentCreate,
     HospitalAmbulanceRead,
+    HospitalMonitoringOverview,
     HospitalOperationsOverview,
     HospitalOperationalUpdate,
+    HospitalReleaseIncidentRequest,
+    HospitalResponseStageUpdate,
     HospitalVerificationUpdate,
     HospitalRead,
     HospitalRequestRead,
     HospitalRequestResponse,
+    SharedHospitalIncidentRead,
 )
 from app.services.hospital_requests import (
     advance_demo_tracking,
     acknowledge_hospital_request,
     assign_hospital_request_ambulance,
+    claim_shared_incident,
     create_demo_ambulance,
+    get_hospital_monitoring_overview,
     get_hospital_operations,
+    release_shared_incident,
     respond_to_hospital_request,
     update_hospital_operations,
+    update_shared_incident_stage,
 )
 from app.services.coordination import CoordinationConflict, CoordinationNotFound
 from app.services.persistence import PersistenceConflict, commit_session
@@ -179,6 +187,11 @@ def approve_hospital_application_endpoint(
         longitude=application.longitude,
         facilities=application.facilities or None,
         emergency_department_status=application.emergency_department_status,
+        operational_data_updated_at=(
+            datetime.now(UTC)
+            if application.emergency_department_status in {"ready", "limited"}
+            else None
+        ),
         is_verified=False,
         status="active",
     )
@@ -417,6 +430,100 @@ def hospital_requests_endpoint(
 ) -> HospitalOperationsOverview:
     try:
         return get_hospital_operations(db, actor, limit)
+    except (CoordinationConflict, CoordinationNotFound) as exc:
+        raise _hospital_error(exc) from exc
+
+
+@router.get("/me/monitoring", response_model=HospitalMonitoringOverview)
+def hospital_monitoring_endpoint(
+    limit: int = Query(default=100, ge=1, le=200),
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_roles("hospital")),
+) -> HospitalMonitoringOverview:
+    try:
+        return get_hospital_monitoring_overview(db, actor, limit)
+    except (CoordinationConflict, CoordinationNotFound) as exc:
+        raise _hospital_error(exc) from exc
+
+
+@router.post(
+    "/me/monitoring/{incident_id}/accept",
+    response_model=SharedHospitalIncidentRead,
+)
+async def accept_shared_incident_endpoint(
+    incident_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_roles("hospital")),
+) -> SharedHospitalIncidentRead:
+    try:
+        result = claim_shared_incident(db, incident_id, actor)
+        await manager.broadcast(
+            {
+                "type": "incident.assigned",
+                "incident_id": incident_id,
+                "assigned_hospital_id": result.assigned_hospital_id,
+                "assigned_hospital_name": result.assigned_hospital_name,
+                "response_stage": result.response_stage,
+                "status": result.status,
+            },
+            broadcast_hospitals=True,
+        )
+        return result
+    except (CoordinationConflict, CoordinationNotFound) as exc:
+        raise _hospital_error(exc) from exc
+
+
+@router.patch(
+    "/me/monitoring/{incident_id}/stage",
+    response_model=SharedHospitalIncidentRead,
+)
+async def update_shared_incident_stage_endpoint(
+    payload: HospitalResponseStageUpdate,
+    incident_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_roles("hospital")),
+) -> SharedHospitalIncidentRead:
+    try:
+        result = update_shared_incident_stage(
+            db, incident_id, actor, payload.stage, payload.notes
+        )
+        await manager.broadcast(
+            {
+                "type": "incident.response_stage_updated",
+                "incident_id": incident_id,
+                "assigned_hospital_id": result.assigned_hospital_id,
+                "assigned_hospital_name": result.assigned_hospital_name,
+                "response_stage": result.response_stage,
+                "status": result.status,
+            },
+            broadcast_hospitals=True,
+        )
+        return result
+    except (CoordinationConflict, CoordinationNotFound) as exc:
+        raise _hospital_error(exc) from exc
+
+
+@router.post(
+    "/me/monitoring/{incident_id}/release",
+    response_model=SharedHospitalIncidentRead,
+)
+async def release_shared_incident_endpoint(
+    payload: HospitalReleaseIncidentRequest,
+    incident_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_roles("hospital")),
+) -> SharedHospitalIncidentRead:
+    try:
+        result = release_shared_incident(db, incident_id, actor, payload.reason)
+        await manager.broadcast(
+            {
+                "type": "incident.unassigned",
+                "incident_id": incident_id,
+                "status": result.status,
+            },
+            broadcast_hospitals=True,
+        )
+        return result
     except (CoordinationConflict, CoordinationNotFound) as exc:
         raise _hospital_error(exc) from exc
 

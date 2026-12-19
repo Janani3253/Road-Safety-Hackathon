@@ -6,7 +6,8 @@ import '../services/auth_service.dart';
 import '../widgets/pulse_mark.dart';
 import 'auth_screen.dart';
 import 'home_screen.dart';
-import 'welcome_screen.dart';
+import 'hospital_monitoring_screen.dart';
+import 'registration_choice_screen.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({
@@ -42,18 +43,23 @@ class _SplashScreenState extends State<SplashScreen> {
       if (savedToken == null) {
         if (!mounted) return;
         Navigator.of(context).pushReplacement(
-          MaterialPageRoute<void>(builder: (_) => const WelcomeScreen()),
+          MaterialPageRoute<void>(
+            builder: (_) => const RegistrationChoiceScreen(),
+          ),
         );
         return;
       }
       if (await _authService.validateSession(savedToken)) {
+        final role = await _authService.fetchUserRole(savedToken);
         if (!mounted) return;
         Navigator.of(context).pushReplacement(
           MaterialPageRoute<void>(
             builder: widget.authenticatedHomeBuilder ??
-                (_) => HomeScreen(
-                      apiService: ApiService(accessToken: savedToken),
-                    ),
+                (_) => role == 'hospital'
+                    ? HospitalMonitoringScreen(accessToken: savedToken)
+                    : HomeScreen(
+                        apiService: ApiService(accessToken: savedToken),
+                      ),
           ),
         );
         return;

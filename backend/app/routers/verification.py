@@ -49,6 +49,14 @@ async def confirm_incident_endpoint(
     try:
         ensure_incident_access(db, incident_id, actor)
         incident = confirm_incident(db, incident_id)
+        await manager.broadcast(
+            {
+                "type": "incident.confirmed",
+                "incident_id": incident_id,
+                "status": incident.status,
+            },
+            broadcast_hospitals=True,
+        )
         for request_id, hospital_id in db.execute(
             select(HospitalRequest.id, HospitalRequest.hospital_id).where(
                 HospitalRequest.incident_id == incident_id,
@@ -100,6 +108,14 @@ async def expire_verification_endpoint(
     try:
         ensure_incident_access(db, incident_id, actor)
         incident = expire_incident_verification(db, incident_id)
+        await manager.broadcast(
+            {
+                "type": "incident.expired",
+                "incident_id": incident_id,
+                "status": incident.status,
+            },
+            broadcast_hospitals=True,
+        )
         for request_id, hospital_id in db.execute(
             select(HospitalRequest.id, HospitalRequest.hospital_id).where(
                 HospitalRequest.incident_id == incident_id,

@@ -320,3 +320,69 @@ class HospitalOperationsOverview(BaseModel):
     expired_count: int
     currently_accepted_count: int
     available_ambulances: list[HospitalAmbulanceRead] = Field(default_factory=list)
+
+
+HospitalResponseStage = Literal[
+    "accepted",
+    "ambulance_dispatched",
+    "reached_scene",
+    "patient_picked_up",
+    "reached_hospital",
+    "treatment_in_progress",
+    "resolved",
+]
+
+
+class HospitalMonitoringSummary(BaseModel):
+    total_incidents: int
+    unassigned_incidents: int
+    assigned_to_me: int
+    assigned_to_others: int
+    ambulances_dispatched: int
+    resolved_incidents: int
+
+
+class SharedHospitalIncidentRead(BaseModel):
+    id: int
+    status: str
+    verification_status: str
+    severity: str
+    location_description: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    accident_type: str | None = None
+    victim_count: int
+    detection_source: str
+    reported_at: datetime
+    distance_km: float | None = None
+    assignment_status: Literal["unassigned", "assigned_to_me", "assigned_to_other"]
+    assigned_hospital_id: int | None = None
+    assigned_hospital_name: str | None = None
+    assigned_at: datetime | None = None
+    response_stage: HospitalResponseStage | None = None
+    response_stage_updated_at: datetime | None = None
+    reporter: IncidentReporterInfo | None = None
+
+
+class HospitalMonitoringOverview(BaseModel):
+    hospital_id: int
+    hospital_name: str
+    summary: HospitalMonitoringSummary
+    incidents: list[SharedHospitalIncidentRead]
+
+
+class HospitalResponseStageUpdate(BaseModel):
+    stage: HospitalResponseStage
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class HospitalReleaseIncidentRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if len(normalized) < 3:
+            raise ValueError("A reason is required")
+        return normalized

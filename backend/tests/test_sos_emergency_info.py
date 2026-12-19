@@ -524,3 +524,317 @@ class SosEmergencyInfoTests(unittest.TestCase):
                 for ev in coord.json()["timeline"]
             )
         )
+
+    def test_end_to_end_approved_verified_hospital_receives_sos_automatically(self) -> None:
+        admin = self._create_user("admin", email="e2e-admin@example.com")
+
+        # 1. Hospital submits onboarding application with readiness & GPS
+        app_res = self.client.post(
+            "/api/v1/hospitals/applications",
+            json={
+                "hospital_name": "Approved Ready Hospital",
+                "registration_license_id": "LIC-E2E-1",
+                "address": "1 Emergency Way",
+                "city": "Chennai",
+                "state": "TN",
+                "postal_code": "600001",
+                "phone": "+919800001111",
+                "emergency_department_phone": "+919800001112",
+                "administrator_name": "Dr. E2E",
+                "email": "e2e-hospital@example.com",
+                "password": "StrongPassword1!",
+                "latitude": 12.9716,
+                "longitude": 77.5946,
+                "emergency_department_status": "ready",
+            },
+        )
+        self.assertEqual(app_res.status_code, 202)
+        app_id = app_res.json()["application_id"]
+
+        # 2. Admin approves application -> hospital created with operational_data_updated_at set
+        approved = self.client.post(
+            f"/api/v1/hospitals/applications/{app_id}/approve",
+            headers=self._headers(admin),
+        )
+        self.assertEqual(approved.status_code, 201)
+        hospital_id = approved.json()["hospital_id"]
+        with self.session_factory() as db:
+            hosp = db.get(Hospital, hospital_id)
+            self.assertIsNotNone(hosp)
+            self.assertFalse(hosp.is_verified)
+            self.assertIsNotNone(hosp.operational_data_updated_at)
+
+        # 3. Admin verifies hospital for automatic matching
+        verified = self.client.patch(
+            f"/api/v1/hospitals/{hospital_id}/verification",
+            headers=self._headers(admin),
+            json={"is_verified": True},
+        )
+        self.assertEqual(verified.status_code, 200)
+        self.assertTrue(verified.json()["is_verified"])
+
+        # 4. Hospital logs in with its approved credentials
+        hosp_login = self.client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "e2e-hospital@example.com",
+                "password": "StrongPassword1!",
+            },
+        )
+        self.assertEqual(hosp_login.status_code, 200)
+        hosp_headers = {"authorization": f"Bearer {hosp_login.json()['access_token']}"}
+
+        # 5. Mobile user registers with full victim & emergency contact info
+        reg = self.client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Karthik Rider",
+                "phone_number": "+919877766655",
+                "email": "karthik@example.com",
+                "password": "StrongPassword1!",
+                "emergency_contact_name": "Divya Rider",
+                "emergency_contact_relationship": "Sister",
+                "emergency_contact_phone": "+919877766644",
+                "emergency_contact_consent": True,
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        victim_login = self.client.post(
+            "/api/v1/auth/login",
+            json={"email": "karthik@example.com", "password": "StrongPassword1!"},
+        )
+        self.assertEqual(victim_login.status_code, 200)
+        victim_headers = {
+            "authorization": f"Bearer {victim_login.json()['access_token']}"
+        }
+
+        # 6. Mobile submits sensor-detected accident and confirms SOS
+        incident_res = self.client.post(
+            "/api/v1/incidents",
+            headers=victim_headers,
+            json={
+                "latitude": 12.9720,
+                "longitude": 77.5950,
+                "detection_source": "mobile_sensor",
+                "notes": "High impact detected",
+            },
+        )
+        self.assertEqual(incident_res.status_code, 201)
+        incident_id = incident_res.json()["id"]
+
+        confirm_res = self.client.post(
+            f"/api/v1/incidents/{incident_id}/confirm",
+            headers=victim_headers,
+        )
+        self.assertEqual(confirm_res.status_code, 200)
+
+        # 7. Approved & verified hospital automatically receives request with full details
+        ops_res = self.client.get(
+            "/api/v1/hospitals/me/requests",
+            headers=hosp_headers,
+        )
+        self.assertEqual(ops_res.status_code, 200)
+        requests = ops_res.json()["requests"]
+        self.assertEqual(len(requests), 1)
+        req = requests[0]
+        self.assertEqual(req["incident_id"], incident_id)
+        self.assertEqual(req["incident"]["reporter"]["full_name"], "Karthik Rider")
+        self.assertEqual(req["incident"]["reporter"]["phone_number"], "+919877766655")
+        self.assertEqual(req["incident"]["reporter"]["email"], "karthik@example.com")
+        self.assertEqual(
+            req["incident"]["reporter"]["emergency_contact_name"], "Divya Rider"
+        )
+        self.assertEqual(
+            req["incident"]["reporter"]["emergency_contact_relationship"], "Sister"
+        )
+        self.assertEqual(
+            req["incident"]["reporter"]["emergency_contact_phone"], "+919877766644"
+        )
+
+        # 8. Hospital acknowledges and accepts the emergency
+        request_id = req["id"]
+        ack_res = self.client.post(
+            f"/api/v1/hospitals/me/requests/{request_id}/acknowledge",
+            headers=hosp_headers,
+        )
+        self.assertEqual(ack_res.status_code, 200)
+
+        accept_res = self.client.post(
+            f"/api/v1/hospitals/me/requests/{request_id}/response",
+            headers=hosp_headers,
+            json={"decision": "accepted"},
+        )
+        self.assertEqual(accept_res.status_code, 200)
+        self.assertEqual(accept_res.json()["status"], "accepted")
+
+        # 9. Admin monitors the updated incident and coordination timeline
+        coord_res = self.client.get(
+            f"/api/v1/incidents/{incident_id}/coordination",
+            headers=self._headers(admin),
+        )
+        self.assertEqual(coord_res.status_code, 200)
+        self.assertEqual(coord_res.json()["hospital_requests"][0]["status"], "accepted")
+
+    def test_shared_hospital_monitoring_atomic_claim_privacy_and_stages(self) -> None:
+        reg = self.client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Priya Victim",
+                "phone_number": "+919800112233",
+                "email": "priya-shared@example.com",
+                "password": "StrongPassword1!",
+                "emergency_contact_name": "Suresh Contact",
+                "emergency_contact_relationship": "Father",
+                "emergency_contact_phone": "+919800445566",
+                "emergency_contact_consent": True,
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        with self.session_factory() as db:
+            victim = db.scalar(
+                select(User).where(User.email == "priya-shared@example.com")
+            )
+            assert victim is not None
+
+        admin = self._create_user("admin", email="shared-admin@example.com")
+        hosp_a = self._create_hospital("ABC Hospital")
+        hosp_b = self._create_hospital("XYZ Hospital")
+        user_a = self._create_user(
+            "hospital", email="shared-ha@example.com", hospital_id=hosp_a.id
+        )
+        user_b = self._create_user(
+            "hospital", email="shared-hb@example.com", hospital_id=hosp_b.id
+        )
+
+        inc_res = self.client.post(
+            "/api/v1/incidents",
+            headers=self._headers(victim),
+            json={
+                "latitude": 12.9720,
+                "longitude": 77.5950,
+                "location_description": "Edappadi",
+                "detection_source": "mobile_sensor",
+            },
+        )
+        self.assertEqual(inc_res.status_code, 201)
+        incident_id = inc_res.json()["id"]
+
+        # Both hospitals see the incident as UNASSIGNED without victim PII
+        mon_a = self.client.get(
+            "/api/v1/hospitals/me/monitoring", headers=self._headers(user_a)
+        )
+        mon_b = self.client.get(
+            "/api/v1/hospitals/me/monitoring", headers=self._headers(user_b)
+        )
+        self.assertEqual(mon_a.status_code, 200)
+        self.assertEqual(mon_b.status_code, 200)
+        self.assertEqual(mon_a.json()["summary"]["unassigned_incidents"], 1)
+        self.assertEqual(mon_a.json()["incidents"][0]["assignment_status"], "unassigned")
+        self.assertIsNone(mon_a.json()["incidents"][0]["reporter"])
+        self.assertIsNone(mon_b.json()["incidents"][0]["reporter"])
+
+        # Hospital A accepts -> succeeds and unlocks victim PII for A only
+        claim_a = self.client.post(
+            f"/api/v1/hospitals/me/monitoring/{incident_id}/accept",
+            headers=self._headers(user_a),
+        )
+        self.assertEqual(claim_a.status_code, 200)
+        self.assertEqual(claim_a.json()["assignment_status"], "assigned_to_me")
+        self.assertEqual(claim_a.json()["assigned_hospital_name"], "ABC Hospital")
+        self.assertEqual(claim_a.json()["reporter"]["full_name"], "Priya Victim")
+        self.assertEqual(
+            claim_a.json()["reporter"]["emergency_contact_relationship"], "Father"
+        )
+
+        # Hospital B tries to accept the same incident -> atomic 409 conflict
+        claim_b = self.client.post(
+            f"/api/v1/hospitals/me/monitoring/{incident_id}/accept",
+            headers=self._headers(user_b),
+        )
+        self.assertEqual(claim_b.status_code, 409)
+        self.assertIn("already been assigned to ABC Hospital", claim_b.json()["detail"])
+
+        # Hospital B sees assignment to ABC Hospital, still NO victim PII, cannot modify stage
+        mon_b2 = self.client.get(
+            "/api/v1/hospitals/me/monitoring", headers=self._headers(user_b)
+        )
+        self.assertEqual(mon_b2.json()["summary"]["unassigned_incidents"], 0)
+        self.assertEqual(mon_b2.json()["summary"]["assigned_to_others"], 1)
+        self.assertEqual(
+            mon_b2.json()["incidents"][0]["assignment_status"], "assigned_to_other"
+        )
+        self.assertIsNone(mon_b2.json()["incidents"][0]["reporter"])
+
+        forbidden_stage = self.client.patch(
+            f"/api/v1/hospitals/me/monitoring/{incident_id}/stage",
+            headers=self._headers(user_b),
+            json={"stage": "ambulance_dispatched"},
+        )
+        self.assertEqual(forbidden_stage.status_code, 409)
+
+        # Hospital A updates stage to ambulance_dispatched, then releases ("Unable to Respond")
+        stage_res = self.client.patch(
+            f"/api/v1/hospitals/me/monitoring/{incident_id}/stage",
+            headers=self._headers(user_a),
+            json={"stage": "ambulance_dispatched"},
+        )
+        self.assertEqual(stage_res.status_code, 200)
+        self.assertEqual(stage_res.json()["response_stage"], "ambulance_dispatched")
+
+        # Admin sees assigned hospital and stage on /api/v1/incidents
+        admin_list = self.client.get(
+            "/api/v1/incidents", headers=self._headers(admin)
+        )
+        self.assertEqual(admin_list.status_code, 200)
+        self.assertEqual(
+            admin_list.json()["items"][0]["assigned_hospital_name"], "ABC Hospital"
+        )
+        self.assertEqual(
+            admin_list.json()["items"][0]["response_stage"], "ambulance_dispatched"
+        )
+
+        # Hospital A releases -> Hospital B can now accept and resolve
+        release_a = self.client.post(
+            f"/api/v1/hospitals/me/monitoring/{incident_id}/release",
+            headers=self._headers(user_a),
+            json={"reason": "Ambulance mechanical failure"},
+        )
+        self.assertEqual(release_a.status_code, 200)
+        self.assertEqual(release_a.json()["assignment_status"], "unassigned")
+
+        claim_b2 = self.client.post(
+            f"/api/v1/hospitals/me/monitoring/{incident_id}/accept",
+            headers=self._headers(user_b),
+        )
+        self.assertEqual(claim_b2.status_code, 200)
+        resolve_b = self.client.patch(
+            f"/api/v1/hospitals/me/monitoring/{incident_id}/stage",
+            headers=self._headers(user_b),
+            json={"stage": "resolved"},
+        )
+        self.assertEqual(resolve_b.status_code, 200)
+        self.assertEqual(resolve_b.json()["response_stage"], "resolved")
+        self.assertEqual(resolve_b.json()["status"], "completed")
+
+    def test_broadcast_hospitals_reaches_all_connected_hospitals(self) -> None:
+        manager = ConnectionManager()
+        ws_a = FakeWebSocket()
+        ws_b = FakeWebSocket()
+        user_a = User(
+            id=11, full_name="H1", email="h1@t.com", password_hash="x", role="hospital", hospital_id=1
+        )
+        user_b = User(
+            id=12, full_name="H2", email="h2@t.com", password_hash="x", role="hospital", hospital_id=2
+        )
+
+        async def run() -> None:
+            await manager.connect(ws_a, user_a)
+            await manager.connect(ws_b, user_b)
+            await manager.broadcast(
+                {"type": "incident.assigned", "incident_id": 1},
+                broadcast_hospitals=True,
+            )
+
+        asyncio.run(run())
+        self.assertEqual(len(ws_a.messages), 1)
+        self.assertEqual(len(ws_b.messages), 1)

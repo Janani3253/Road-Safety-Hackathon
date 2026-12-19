@@ -24,6 +24,7 @@ from app.services.incidents import (
 from app.services.persistence import PersistenceConflict
 from app.core.auth import require_roles
 from app.models.user import User
+from app.routers.realtime import manager
 from app.services.incident_access import ensure_incident_access
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
@@ -35,13 +36,22 @@ router = APIRouter(prefix="/incidents", tags=["incidents"])
     status_code=status.HTTP_201_CREATED,
     summary="Report a new accident incident",
 )
-def create_incident_endpoint(
+async def create_incident_endpoint(
     payload: IncidentCreate,
     db: Session = Depends(get_db),
     actor: User = Depends(require_roles("operator", "dispatcher", "admin")),
 ) -> IncidentRead:
     try:
-        return create_incident(db, payload, reporter_user_id=actor.id)
+        incident = create_incident(db, payload, reporter_user_id=actor.id)
+        await manager.broadcast(
+            {
+                "type": "incident.created",
+                "incident_id": incident.id,
+                "status": incident.status,
+            },
+            broadcast_hospitals=True,
+        )
+        return incident
     except PersistenceConflict as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

@@ -44,6 +44,44 @@ void main() {
 
     expect(store.token, isNull);
     expect(find.text('Authorized login'), findsOneWidget);
+    expect(find.text('Register as User or Hospital'), findsOneWidget);
+    service.close();
+  });
+
+  testWidgets('unauthenticated startup shows Register as User and Register as Hospital',
+      (tester) async {
+    final store = _MemoryTokenStore();
+    final service = AuthService.withTokenStore(
+      tokenStore: store,
+      client: MockClient((_) async => http.Response('{}', 200)),
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: SplashScreen(authService: service)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Register as User'), findsOneWidget);
+    expect(find.text('Register as Hospital'), findsOneWidget);
+    expect(find.text('Already have an account? Sign in'), findsOneWidget);
+    service.close();
+  });
+
+  testWidgets('valid hospital saved session navigates to HospitalMonitoringScreen',
+      (tester) async {
+    final store = _MemoryTokenStore()..token = 'hospital-token';
+    final service = AuthService.withTokenStore(
+      tokenStore: store,
+      client: MockClient(
+        (_) async => http.Response('{"id":4,"role":"hospital"}', 200),
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: SplashScreen(authService: service)),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('Hospital Emergency Monitor'), findsOneWidget);
     service.close();
   });
 }

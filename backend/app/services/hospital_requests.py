@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 import math
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.demo import (
@@ -23,9 +23,12 @@ from app.schemas.hospitals import (
     DemoAmbulanceCreate,
     HospitalIncidentSummary,
     HospitalAmbulanceRead,
+    HospitalMonitoringOverview,
+    HospitalMonitoringSummary,
     HospitalOperationsOverview,
     HospitalRead,
     HospitalRequestRead,
+    SharedHospitalIncidentRead,
 )
 from app.schemas.incidents import IncidentReporterInfo
 from app.services.coordination import CoordinationConflict, CoordinationNotFound, _incident
@@ -1034,3 +1037,368 @@ def update_hospital_operations(
     commit_session(db)
     db.refresh(hospital)
     return HospitalRead.model_validate(hospital)
+
+
+_DISPATCHED_STAGES = {
+    "ambulance_dispatched",
+    "reached_scene",
+    "patient_picked_up",
+    "reached_hospital",
+    "treatment_in_progress",
+}
+
+_STAGE_TO_INCIDENT_STATUS: dict[str, str] = {
+    "accepted": "hospital_assigned",
+    "ambulance_dispatched": "ambulance_assigned",
+    "reached_scene": "rescue_in_progress",
+    "patient_picked_up": "rescue_in_progress",
+    "reached_hospital": "rescue_in_progress",
+    "treatment_in_progress": "rescue_in_progress",
+    "resolved": "completed",
+}
+
+
+def _require_active_hospital(db: Session, user: User) -> Hospital:
+    if user.hospital_id is None:
+        raise CoordinationConflict("Hospital account is not linked to a hospital")
+    hospital = db.scalar(select(Hospital).where(Hospital.id == user.hospital_id))
+    if hospital is None or hospital.status != "active":
+        raise CoordinationNotFound("Hospital is unavailable")
+    return hospital
+
+
+def _shared_incident_read(
+    incident: Incident,
+    hospital: Hospital,
+    hospitals_by_id: dict[int, str],
+    reporters_by_id: dict[int, User],
+) -> SharedHospitalIncidentRead:
+    if incident.assigned_hospital_id is None:
+        assignment_status = "unassigned"
+    elif incident.assigned_hospital_id == hospital.id:
+        assignment_status = "assigned_to_me"
+    else:
+        assignment_status = "assigned_to_other"
+
+    distance_km: float | None = None
+    if (
+        hospital.latitude is not None
+        and hospital.longitude is not None
+        and incident.latitude is not None
+        and incident.longitude is not None
+    ):
+        distance_km = round(
+            _distance_km(
+                float(hospital.latitude),
+                float(hospital.longitude),
+                float(incident.latitude),
+                float(incident.longitude),
+            ),
+            2,
+        )
+
+    reporter_info = None
+    if (
+        assignment_status == "assigned_to_me"
+        and incident.reported_by_user_id is not None
+        and incident.reported_by_user_id in reporters_by_id
+    ):
+        reporter_info = IncidentReporterInfo.model_validate(
+            reporters_by_id[incident.reported_by_user_id]
+        )
+
+    return SharedHospitalIncidentRead(
+        id=incident.id,
+        status=incident.status,
+        verification_status=incident.verification_status,
+        severity=incident.severity,
+        location_description=incident.location_description,
+        latitude=float(incident.latitude) if incident.latitude is not None else None,
+        longitude=float(incident.longitude) if incident.longitude is not None else None,
+        accident_type=incident.accident_type,
+        victim_count=incident.victim_count,
+        detection_source=incident.detection_source,
+        reported_at=incident.reported_at,
+        distance_km=distance_km,
+        assignment_status=assignment_status,
+        assigned_hospital_id=incident.assigned_hospital_id,
+        assigned_hospital_name=(
+            hospitals_by_id.get(incident.assigned_hospital_id)
+            if incident.assigned_hospital_id is not None
+            else None
+        ),
+        assigned_at=incident.assigned_at,
+        response_stage=incident.response_stage,
+        response_stage_updated_at=incident.response_stage_updated_at,
+        reporter=reporter_info,
+    )
+
+
+def get_hospital_monitoring_overview(
+    db: Session,
+    user: User,
+    limit: int = 100,
+) -> HospitalMonitoringOverview:
+    hospital = _require_active_hospital(db, user)
+    incidents = list(
+        db.scalars(
+            select(Incident)
+            .where(Incident.verification_status != "cancelled")
+            .order_by(Incident.reported_at.desc(), Incident.id.desc())
+            .limit(limit)
+        )
+    )
+    hospital_ids = {
+        inc.assigned_hospital_id for inc in incidents if inc.assigned_hospital_id is not None
+    }
+    hospitals_by_id: dict[int, str] = (
+        dict(
+            db.execute(
+                select(Hospital.id, Hospital.name).where(Hospital.id.in_(hospital_ids))
+            ).all()
+        )
+        if hospital_ids
+        else {}
+    )
+    assigned_reporter_ids = {
+        inc.reported_by_user_id
+        for inc in incidents
+        if inc.assigned_hospital_id == hospital.id and inc.reported_by_user_id is not None
+    }
+    reporters_by_id: dict[int, User] = (
+        {
+            u.id: u
+            for u in db.scalars(select(User).where(User.id.in_(assigned_reporter_ids)))
+        }
+        if assigned_reporter_ids
+        else {}
+    )
+
+    items = [
+        _shared_incident_read(inc, hospital, hospitals_by_id, reporters_by_id)
+        for inc in incidents
+    ]
+    summary = HospitalMonitoringSummary(
+        total_incidents=len(items),
+        unassigned_incidents=sum(1 for i in items if i.assignment_status == "unassigned"),
+        assigned_to_me=sum(1 for i in items if i.assignment_status == "assigned_to_me"),
+        assigned_to_others=sum(
+            1 for i in items if i.assignment_status == "assigned_to_other"
+        ),
+        ambulances_dispatched=sum(
+            1 for i in items if i.response_stage in _DISPATCHED_STAGES
+        ),
+        resolved_incidents=sum(
+            1 for i in items if i.response_stage == "resolved" or i.status == "completed"
+        ),
+    )
+    return HospitalMonitoringOverview(
+        hospital_id=hospital.id,
+        hospital_name=hospital.name,
+        summary=summary,
+        incidents=items,
+    )
+
+
+def claim_shared_incident(
+    db: Session,
+    incident_id: int,
+    user: User,
+) -> SharedHospitalIncidentRead:
+    hospital = _require_active_hospital(db, user)
+    now = datetime.now(UTC)
+
+    result = db.execute(
+        update(Incident)
+        .where(
+            Incident.id == incident_id,
+            Incident.assigned_hospital_id.is_(None),
+            Incident.verification_status != "cancelled",
+        )
+        .values(
+            assigned_hospital_id=hospital.id,
+            assigned_at=now,
+            response_stage="accepted",
+            response_stage_updated_at=now,
+            status="hospital_assigned",
+            updated_at=now,
+        )
+    )
+    if result.rowcount == 0:
+        existing = db.scalar(select(Incident).where(Incident.id == incident_id))
+        if existing is None:
+            raise CoordinationNotFound("Incident not found")
+        if existing.verification_status == "cancelled" or existing.status == "cancelled":
+            raise CoordinationConflict("This incident has been cancelled.")
+        if existing.assigned_hospital_id is not None:
+            assigned_hospital = db.get(Hospital, existing.assigned_hospital_id)
+            assigned_name = assigned_hospital.name if assigned_hospital else "another hospital"
+            raise CoordinationConflict(
+                f"This incident has already been assigned to {assigned_name}."
+            )
+        raise CoordinationConflict("Incident cannot be accepted at this time.")
+
+    # Sync existing HospitalRequest record for backward compatibility
+    existing_req = db.scalar(
+        select(HospitalRequest).where(
+            HospitalRequest.incident_id == incident_id,
+            HospitalRequest.hospital_id == hospital.id,
+        )
+    )
+    if existing_req is None:
+        db.add(
+            HospitalRequest(
+                incident_id=incident_id,
+                hospital_id=hospital.id,
+                requested_by_user_id=user.id,
+                responded_by_user_id=user.id,
+                delivered_by_user_id=user.id,
+                status="accepted",
+                delivered_at=now,
+                responded_at=now,
+                request_notes="Accepted via shared emergency monitoring dashboard.",
+            )
+        )
+    else:
+        existing_req.status = "accepted"
+        existing_req.delivered_at = existing_req.delivered_at or now
+        existing_req.delivered_by_user_id = existing_req.delivered_by_user_id or user.id
+        existing_req.responded_at = now
+        existing_req.responded_by_user_id = user.id
+
+    _event(
+        db,
+        incident_id=incident_id,
+        event_type="hospital_accepted_incident",
+        status="accepted",
+        actor_user_id=user.id,
+        details={"hospital_id": hospital.id, "hospital_name": hospital.name},
+    )
+    commit_session(db)
+
+    incident = db.scalar(select(Incident).where(Incident.id == incident_id))
+    assert incident is not None
+    reporters_by_id: dict[int, User] = {}
+    if incident.reported_by_user_id is not None:
+        reporter = db.get(User, incident.reported_by_user_id)
+        if reporter is not None:
+            reporters_by_id[reporter.id] = reporter
+    return _shared_incident_read(
+        incident,
+        hospital,
+        {hospital.id: hospital.name},
+        reporters_by_id,
+    )
+
+
+def update_shared_incident_stage(
+    db: Session,
+    incident_id: int,
+    user: User,
+    stage: str,
+    notes: str | None = None,
+) -> SharedHospitalIncidentRead:
+    hospital = _require_active_hospital(db, user)
+    incident = db.scalar(
+        select(Incident).where(Incident.id == incident_id).with_for_update()
+    )
+    if incident is None:
+        raise CoordinationNotFound("Incident not found")
+    if incident.assigned_hospital_id is None:
+        raise CoordinationConflict("Accept this incident before updating its status.")
+    if incident.assigned_hospital_id != hospital.id:
+        assigned_hospital = db.get(Hospital, incident.assigned_hospital_id)
+        assigned_name = assigned_hospital.name if assigned_hospital else "another hospital"
+        raise CoordinationConflict(
+            f"This incident is assigned to {assigned_name} and cannot be modified."
+        )
+
+    now = datetime.now(UTC)
+    incident.response_stage = stage
+    incident.response_stage_updated_at = now
+    incident.status = _STAGE_TO_INCIDENT_STATUS.get(stage, incident.status)
+    incident.updated_at = now
+
+    _event(
+        db,
+        incident_id=incident_id,
+        event_type="hospital_response_stage_updated",
+        status=stage,
+        actor_user_id=user.id,
+        details={
+            "hospital_id": hospital.id,
+            "hospital_name": hospital.name,
+            "stage": stage,
+            **({"notes": notes.strip()} if notes and notes.strip() else {}),
+        },
+    )
+    commit_session(db)
+    db.refresh(incident)
+
+    reporters_by_id: dict[int, User] = {}
+    if incident.reported_by_user_id is not None:
+        reporter = db.get(User, incident.reported_by_user_id)
+        if reporter is not None:
+            reporters_by_id[reporter.id] = reporter
+    return _shared_incident_read(
+        incident,
+        hospital,
+        {hospital.id: hospital.name},
+        reporters_by_id,
+    )
+
+
+def release_shared_incident(
+    db: Session,
+    incident_id: int,
+    user: User,
+    reason: str,
+) -> SharedHospitalIncidentRead:
+    hospital = _require_active_hospital(db, user)
+    incident = db.scalar(
+        select(Incident).where(Incident.id == incident_id).with_for_update()
+    )
+    if incident is None:
+        raise CoordinationNotFound("Incident not found")
+    if incident.assigned_hospital_id != hospital.id:
+        raise CoordinationConflict(
+            "You can only release an incident currently assigned to your hospital."
+        )
+    if incident.response_stage == "resolved" or incident.status == "completed":
+        raise CoordinationConflict("Resolved incidents cannot be released.")
+
+    now = datetime.now(UTC)
+    incident.assigned_hospital_id = None
+    incident.assigned_at = None
+    incident.response_stage = None
+    incident.response_stage_updated_at = now
+    incident.status = "verified" if incident.verification_status == "confirmed" else "verification_pending"
+    incident.updated_at = now
+
+    existing_req = db.scalar(
+        select(HospitalRequest).where(
+            HospitalRequest.incident_id == incident_id,
+            HospitalRequest.hospital_id == hospital.id,
+        )
+    )
+    if existing_req is not None:
+        existing_req.status = "rejected"
+        existing_req.response_reason = reason
+        existing_req.responded_at = now
+        existing_req.responded_by_user_id = user.id
+
+    _event(
+        db,
+        incident_id=incident_id,
+        event_type="hospital_released_incident",
+        status="unassigned",
+        actor_user_id=user.id,
+        details={
+            "hospital_id": hospital.id,
+            "hospital_name": hospital.name,
+            "reason": reason,
+        },
+    )
+    commit_session(db)
+    db.refresh(incident)
+    return _shared_incident_read(incident, hospital, {}, {})

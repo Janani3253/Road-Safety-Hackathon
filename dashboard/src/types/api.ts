@@ -38,6 +38,11 @@ export interface Incident {
   cancelled_at: string | null;
   severity: string;
   notes: string | null;
+  assigned_hospital_id?: number | null;
+  assigned_hospital_name?: string | null;
+  assigned_at?: string | null;
+  response_stage?: HospitalResponseStage | null;
+  response_stage_updated_at?: string | null;
   reporter?: IncidentReporterInfo | null;
   created_at: string;
   updated_at: string;
@@ -252,5 +257,52 @@ export interface HospitalOperationsOverview {
   expired_count: number;
   currently_accepted_count: number;
   available_ambulances: HospitalAmbulance[];
+}
+
+export type HospitalResponseStage =
+  | "accepted"
+  | "ambulance_dispatched"
+  | "reached_scene"
+  | "patient_picked_up"
+  | "reached_hospital"
+  | "treatment_in_progress"
+  | "resolved";
+
+export interface HospitalMonitoringSummary {
+  total_incidents: number;
+  unassigned_incidents: number;
+  assigned_to_me: number;
+  assigned_to_others: number;
+  ambulances_dispatched: number;
+  resolved_incidents: number;
+}
+
+export interface SharedHospitalIncident {
+  id: number;
+  status: string;
+  verification_status: string;
+  severity: string;
+  location_description: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  accident_type: string | null;
+  victim_count: number;
+  detection_source: string;
+  reported_at: string;
+  distance_km: number | null;
+  assignment_status: "unassigned" | "assigned_to_me" | "assigned_to_other";
+  assigned_hospital_id: number | null;
+  assigned_hospital_name: string | null;
+  assigned_at: string | null;
+  response_stage: HospitalResponseStage | null;
+  response_stage_updated_at: string | null;
+  reporter: IncidentReporterInfo | null;
+}
+
+export interface HospitalMonitoringOverview {
+  hospital_id: number;
+  hospital_name: string;
+  summary: HospitalMonitoringSummary;
+  incidents: SharedHospitalIncident[];
 }
 

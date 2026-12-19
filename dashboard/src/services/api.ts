@@ -11,8 +11,11 @@ import type {
   Hospital,
   HospitalApplication,
   HospitalAmbulance,
+  HospitalMonitoringOverview,
   HospitalOperationsOverview,
   HospitalRequest,
+  HospitalResponseStage,
+  SharedHospitalIncident,
 } from "../types/api";
 
 export const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000")
@@ -276,6 +279,41 @@ export function assignHospitalAmbulance(requestId: number, ambulanceId: number) 
     {
       method: "POST",
       body: JSON.stringify({ ambulance_id: ambulanceId }),
+    },
+  );
+}
+
+export function fetchHospitalMonitoring() {
+  return requestJson<HospitalMonitoringOverview>("/api/v1/hospitals/me/monitoring");
+}
+
+export function acceptSharedIncident(incidentId: number) {
+  return requestJson<SharedHospitalIncident>(
+    `/api/v1/hospitals/me/monitoring/${incidentId}/accept`,
+    { method: "POST" },
+  );
+}
+
+export function updateSharedIncidentStage(
+  incidentId: number,
+  stage: HospitalResponseStage,
+  notes?: string,
+) {
+  return requestJson<SharedHospitalIncident>(
+    `/api/v1/hospitals/me/monitoring/${incidentId}/stage`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ stage, ...(notes ? { notes } : {}) }),
+    },
+  );
+}
+
+export function releaseSharedIncident(incidentId: number, reason: string) {
+  return requestJson<SharedHospitalIncident>(
+    `/api/v1/hospitals/me/monitoring/${incidentId}/release`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason }),
     },
   );
 }

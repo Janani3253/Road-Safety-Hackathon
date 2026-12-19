@@ -5,6 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.models.hospital import Hospital
 from app.models.incident import Incident
 from app.models.user import User
 from app.models.victim_assessment import VictimAssessment
@@ -137,14 +138,29 @@ def attach_reporter_details(
         for incident in incidents
         if incident.reported_by_user_id is not None
     }
+    hospital_ids = {
+        incident.assigned_hospital_id
+        for incident in incidents
+        if incident.assigned_hospital_id is not None
+    }
     users_by_id: dict[int, User] = {}
     if user_ids:
         for user in db.scalars(select(User).where(User.id.in_(user_ids))):
             users_by_id[user.id] = user
+    hospitals_by_id: dict[int, str] = {}
+    if hospital_ids:
+        for hospital_id, hospital_name in db.execute(
+            select(Hospital.id, Hospital.name).where(Hospital.id.in_(hospital_ids))
+        ):
+            hospitals_by_id[hospital_id] = hospital_name
 
     results: list[IncidentRead] = []
     for incident in incidents:
         read_model = IncidentRead.model_validate(incident)
+        if incident.assigned_hospital_id is not None:
+            read_model.assigned_hospital_name = hospitals_by_id.get(
+                incident.assigned_hospital_id
+            )
         if (
             incident.reported_by_user_id is not None
             and incident.reported_by_user_id in users_by_id
