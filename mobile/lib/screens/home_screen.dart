@@ -1,19 +1,23 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../core/config.dart';
 import '../core/theme.dart';
 import '../models/detection_event.dart';
 import '../models/detection_history_record.dart';
 import '../services/api_service.dart';
+import '../services/background_motion_service.dart';
 import '../services/detection_engine.dart';
 import '../services/detection_history_store.dart';
 import '../services/emergency_workflow.dart';
+import '../services/incident_api.dart';
 import '../services/incident_outbox_store.dart';
 import '../services/location_service.dart';
 import '../services/motion_sensor_service.dart';
 import '../services/auth_service.dart';
+import '../utils/api_url.dart';
 import '../widgets/pulse_mark.dart';
 import 'auth_screen.dart';
 import 'emergency_alert_screen.dart';
@@ -42,6 +46,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final ApiService _apiService;
   late final SensorMonitoringService _sensorService;
+  late final BackgroundMotionService _backgroundService;
   late final LocationService _locationService;
   late final DetectionHistoryStore _historyStore;
   late final IncidentOutboxStore _outboxStore;
@@ -59,6 +64,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   List<DetectionHistoryRecord> _history = const [];
   List<PendingIncidentReport> _pendingReports = const [];
   bool _isMonitoring = false;
+  bool _backgroundServiceRunning = false;
   bool _isStarting = false;
   bool _resumeMonitoringOnForeground = false;
   bool _alertOpen = false;
@@ -72,6 +78,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _ownsApiService = widget.apiService == null;
     _apiService = widget.apiService ?? ApiService();
     _locationService = widget.locationService ?? LocationService();
+    _backgroundService = BackgroundMotionService();
     _historyStore =
         widget.historyStore ?? SharedPreferencesDetectionHistoryStore();
     _outboxStore = widget.outboxStore ?? FlutterSecureIncidentOutboxStore();
@@ -96,6 +103,87 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     unawaited(_refreshLocationAvailability());
     unawaited(_loadHistory());
     unawaited(_loadPendingReports());
+    unawaited(_restoreBackgroundMonitoring());
+  }
+
+  Future<void> _restoreBackgroundMonitoring() async {
+    try {
+      final enabled = await _backgroundService.isEnabled();
+      if (!enabled) {
+        final detection = await _backgroundService.consumeDetection();
+        if (detection != null && mounted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _onDetection(
+                detection.event,
+                existingReceipt: detection.receipt,
+                backgroundSubmissionPending: true,
+              );
+            }
+          });
+        }
+        return;
+      }
+      await _backgroundService.configureSubmission(
+        accessToken: await _authService.readToken(),
+        incidentEndpoint: incidentCreateUri().toString(),
+      );
+      if (!await _backgroundService.isRunning()) {
+        await _startMonitoring();
+        return;
+      }
+      final detection = await _backgroundService.consumeDetection();
+      if (!mounted) return;
+      if (detection != null) {
+        final configured = await _backgroundService.isSubmissionConfigured();
+        setState(() {
+          _isMonitoring = true;
+          _backgroundServiceRunning = true;
+          _sensorStatus = configured
+              ? 'MONITORING ON · secure background reporting enabled'
+              : 'MONITORING ON · open app to submit background detections';
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _onDetection(
+              detection.event,
+              existingReceipt: detection.receipt,
+              backgroundSubmissionPending: true,
+            );
+          }
+        });
+        return;
+      }
+      await _sensorService.start(
+        onDetection: _onDetection,
+        onError: _onSensorError,
+      );
+      if (!mounted) return;
+      final configured = await _backgroundService.isSubmissionConfigured();
+      setState(() {
+        _isMonitoring = true;
+        _backgroundServiceRunning = true;
+        _sensorStatus = configured
+            ? 'MONITORING ON · secure background reporting enabled'
+            : 'MONITORING ON · HTTPS required for background reporting';
+      });
+    } on PlatformException {
+      if (!mounted) return;
+      setState(() {
+        _sensorStatus = 'Android monitoring service could not be restored';
+      });
+    } on MissingPluginException {
+      if (!mounted) return;
+      setState(() {
+        _sensorStatus = 'Android monitoring service is unavailable';
+      });
+    } on Exception catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _sensorStatus =
+            'Could not restore motion sensors (${error.runtimeType})';
+      });
+    }
   }
 
   @override
@@ -106,6 +194,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (_resumeMonitoringOnForeground) {
         _resumeMonitoringOnForeground = false;
         unawaited(_startMonitoring());
+      } else if (_backgroundServiceRunning && _isMonitoring) {
+        unawaited(_resumeFromBackground());
       }
       unawaited(_refreshLocationAvailability());
     } else if (state == AppLifecycleState.inactive ||
@@ -114,12 +204,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _historySyncTimer?.cancel();
       _historySyncTimer = null;
       if (_isMonitoring || _sensorService.isRunning) {
-        _resumeMonitoringOnForeground = true;
         unawaited(_sensorService.stop());
-        if (mounted) {
+        if (!_backgroundServiceRunning) {
+          _resumeMonitoringOnForeground = true;
+        }
+        if (mounted && !_backgroundServiceRunning) {
           setState(() {
             _isMonitoring = false;
             _sensorStatus = 'Paused while the app is in the background';
+          });
+        } else if (mounted) {
+          setState(() {
+            _sensorStatus = 'Android foreground monitoring is active';
           });
         }
       }
@@ -145,9 +241,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       final availability = await _locationService.checkAvailability();
       if (!mounted) return;
+      final backgroundPermission =
+          availability == LocationAvailability.available &&
+              await _locationService.hasBackgroundPermission();
       setState(() {
         _locationStatus = switch (availability) {
-          LocationAvailability.available => 'Permission granted',
+          LocationAvailability.available => backgroundPermission
+              ? 'Permission granted · background access'
+              : 'Permission granted · allow all the time for background reports',
           LocationAvailability.serviceDisabled => 'GPS is disabled',
           LocationAvailability.permissionRequired => 'Permission needed',
           LocationAvailability.permissionDeniedForever =>
@@ -219,6 +320,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           final updated = record.copyWith(
             backendStatus: snapshot.status,
             verificationStatus: snapshot.verificationStatus,
+            autoEscalatedAt: snapshot.autoEscalatedAt,
             lastSyncedAt: DateTime.now(),
           );
           await _historyStore.save(updated);
@@ -273,11 +375,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _startMonitoring() async {
     if (_isStarting || _isMonitoring || _alertOpen) return;
+    if (_backgroundService.isSupported &&
+        !await _ensureBackgroundLocationPermission()) {
+      return;
+    }
     setState(() {
       _isStarting = true;
       _sensorStatus = 'Starting motion sensors';
     });
+    var backgroundServiceStarted = false;
+    var backgroundReportSubmissionEnabled = false;
     try {
+      try {
+        backgroundReportSubmissionEnabled = await _backgroundService.start(
+          samplingPeriod: Duration(
+            milliseconds:
+                AppConfig.sensorSampleIntervalMs.clamp(20, 1000).toInt(),
+          ),
+          impactThreshold: AppConfig.impactThreshold,
+          combinedAccelerationThreshold:
+              AppConfig.combinedAccelerationThreshold,
+          rotationThreshold: AppConfig.rotationThreshold,
+          demoMode: AppConfig.demoModeEnabled,
+          accessToken: await _authService.readToken(),
+          incidentEndpoint: incidentCreateUri().toString(),
+        );
+        backgroundServiceStarted = _backgroundService.isSupported;
+      } on PlatformException {
+        backgroundServiceStarted = false;
+      } on MissingPluginException {
+        backgroundServiceStarted = false;
+      }
       await _sensorService.start(
         onDetection: _onDetection,
         onError: _onSensorError,
@@ -293,13 +421,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       } else {
         setState(() {
           _isMonitoring = true;
-          _sensorStatus = 'Monitoring on this device';
+          _backgroundServiceRunning = backgroundServiceStarted;
+          _sensorStatus = !backgroundServiceStarted
+              ? 'MONITORING ON · app must remain open'
+              : backgroundReportSubmissionEnabled
+                  ? 'MONITORING ON · secure background reporting enabled'
+                  : 'MONITORING ON · HTTPS required for background reporting';
         });
       }
     } on Exception catch (error) {
+      if (backgroundServiceStarted) {
+        await _backgroundService.stop();
+      }
       if (!mounted) return;
       setState(() {
         _isMonitoring = false;
+        _backgroundServiceRunning = false;
         _sensorStatus = 'Sensors unavailable (${error.runtimeType})';
       });
     } finally {
@@ -309,23 +446,74 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _stopMonitoring() async {
     _resumeMonitoringOnForeground = false;
+    await _backgroundService.stop();
+    _backgroundServiceRunning = false;
     await _sensorService.stop();
     if (!mounted) return;
     setState(() {
       _isMonitoring = false;
-      _sensorStatus = 'Monitoring is off';
+      _sensorStatus = 'MONITORING OFF';
     });
+  }
+
+  Future<bool> _ensureBackgroundLocationPermission() async {
+    if (await _locationService.hasBackgroundPermission()) return true;
+    final permission = await _locationService.requestForegroundPermission();
+    if (permission == DeviceLocationPermission.deniedForever && mounted) {
+      setState(() => _locationStatus = 'Permission blocked in settings');
+    }
+    if (await _locationService.hasBackgroundPermission()) return true;
+    if (!mounted) return false;
+    final openSettings = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Allow background location'),
+        content: const Text(
+          'To create a server verification incident after an impact is detected '
+          'while this app is in the background, Android must grant RescuePulse '
+          'AI “Allow all the time” location access. Location is only submitted '
+          'with a detected event. You can still cancel this permission request.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Open app settings'),
+          ),
+        ],
+      ),
+    );
+    if (openSettings == true) {
+      await _locationService.openAppSettings();
+      if (mounted) {
+        setState(() {
+          _locationStatus =
+              'Grant “Allow all the time”, return here, then start monitoring';
+        });
+      }
+    }
+    return false;
   }
 
   void _onSensorError(Object error) {
     if (!mounted) return;
     setState(() {
-      _isMonitoring = false;
-      _sensorStatus = 'Sensor stream unavailable (${error.runtimeType})';
+      _isMonitoring = _backgroundServiceRunning;
+      _sensorStatus = _backgroundServiceRunning
+          ? 'MONITORING ON · Android service active; foreground sensor stream '
+              'unavailable (${error.runtimeType})'
+          : 'MONITORING OFF · sensor stream unavailable (${error.runtimeType})';
     });
   }
 
-  void _onDetection(DetectionEvent event) {
+  void _onDetection(
+    DetectionEvent event, {
+    IncidentReceipt? existingReceipt,
+    bool backgroundSubmissionPending = false,
+  }) {
     if (!mounted || _alertOpen) return;
     final workflow = EmergencyWorkflow(
       event: event,
@@ -333,6 +521,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       locationService: _locationService,
       historyStore: _historyStore,
       outboxStore: _outboxStore,
+      existingReceipt: existingReceipt,
+      cancelPendingDetection: _backgroundService.cancelPendingDetection,
+      backgroundSubmissionPending: backgroundSubmissionPending,
     );
     _launchWorkflow(workflow);
   }
@@ -365,10 +556,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _historySyncTimer?.cancel();
     _historySyncTimer = null;
     _resumeMonitoringOnForeground = false;
-    unawaited(_sensorService.stop());
+    if (_backgroundServiceRunning) {
+      unawaited(_sensorService.stop());
+    }
     setState(() {
-      _isMonitoring = false;
-      _sensorStatus = 'Paused for emergency verification';
+      _sensorStatus = _isMonitoring
+          ? 'MONITORING ON · verification alert active'
+          : 'Monitoring is off';
     });
     _currentWorkflow = workflow;
     workflow.start();
@@ -383,11 +577,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _alertOpen = false;
         if (identical(_currentWorkflow, workflow)) _currentWorkflow = null;
         workflow.dispose();
+        unawaited(_backgroundService.clearDetection());
         unawaited(_loadHistory());
         unawaited(_loadPendingReports());
         if (_selectedIndex == 1) _startHistoryPolling();
       }),
     );
+  }
+
+  Future<void> _resumeFromBackground() async {
+    final serviceStillRunning = await _backgroundService.isRunning();
+    if (!serviceStillRunning) {
+      if (await _backgroundService.isEnabled()) {
+        await _startMonitoring();
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _backgroundServiceRunning = false;
+        _isMonitoring = false;
+        _sensorStatus = 'Monitoring was stopped from the Android notification';
+      });
+      return;
+    }
+
+    final detection = await _backgroundService.consumeDetection();
+    if (!mounted) return;
+    if (detection != null) {
+      _onDetection(
+        detection.event,
+        existingReceipt: detection.receipt,
+        backgroundSubmissionPending: true,
+      );
+    } else {
+      await _sensorService.start(
+        onDetection: _onDetection,
+        onError: _onSensorError,
+      );
+      if (!mounted) return;
+      setState(() {
+        _isMonitoring = true;
+        _backgroundServiceRunning = true;
+        _sensorStatus = 'MONITORING ON · Android foreground service active';
+      });
+    }
   }
 
   void _signInAgain() {
@@ -482,8 +715,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 7),
           const Text(
-            'Optional on-device motion monitoring. Location is requested only '
-            'after a possible event.',
+            'Monitoring starts only when you enable it. On Android, a visible '
+            'foreground service continues while the app is minimized; this uses '
+            'extra battery and can be stopped here or from its notification.',
             style: TextStyle(
               color: RescueColors.secondaryText,
               fontSize: 12,
@@ -544,8 +778,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 const SizedBox(height: 7),
                 const Text(
                   'A configurable rule-based baseline monitors accelerometer '
-                  'and gyroscope patterns while this app is active. It is not '
-                  'a validated detector and can miss or falsely flag events.',
+                  'and gyroscope patterns. Android can show a possible-impact '
+                  'prompt in the background; it does not report or confirm an '
+                  'incident until you open the app. This is not a validated detector.',
                   style: TextStyle(
                     color: RescueColors.secondaryText,
                     fontSize: 11,
@@ -578,8 +813,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  'Monitoring pauses when the app is backgrounded and resumes '
-                  'only if you had enabled it.',
+                  'Starting is your consent to keep Android sensors active with '
+                  'an ongoing notification and partial wake lock. Background '
+                  'monitoring may increase battery use and varies by device.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     color: RescueColors.secondaryText,
@@ -715,7 +951,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       side: const BorderSide(color: Color(0xFFFECACA)),
                     ),
                     onPressed: () async {
+                      if (_isMonitoring || _backgroundServiceRunning) {
+                        await _stopMonitoring();
+                      }
+                      await _backgroundService.clearSubmissionConfig();
                       await _authService.logout();
+                      await _backgroundService.clearSubmissionConfig();
                       if (!mounted) return;
                       Navigator.of(context).pushAndRemoveUntil(
                         MaterialPageRoute<void>(
@@ -968,6 +1209,15 @@ class _HistoryTile extends StatelessWidget {
                         fontSize: 9,
                       ),
                     ),
+                  if (record.autoEscalatedAt != null)
+                    Text(
+                      'Automatically escalated after no response · '
+                      '${record.autoEscalatedAt!.toLocal()}',
+                      style: const TextStyle(
+                        color: RescueColors.amber,
+                        fontSize: 9,
+                      ),
+                    ),
                 ],
                 const SizedBox(height: 6),
                 Text(
@@ -987,6 +1237,9 @@ class _HistoryTile extends StatelessWidget {
   }
 
   (String, Color) _serverStatusPresentation(DetectionHistoryRecord record) {
+    if (record.autoEscalatedAt != null) {
+      return ('Automatically escalated · no user response', RescueColors.red);
+    }
     if (record.verificationStatus == 'cancelled' ||
         record.backendStatus == 'cancelled') {
       return ('Cancelled by user', RescueColors.safeText);

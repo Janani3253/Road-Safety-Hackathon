@@ -286,12 +286,14 @@ h1 { margin: 0; color: var(--ink); font-size: 27px; font-weight: 720; letter-spa
 .primary-button:disabled, .secondary-button:disabled, .danger-button:disabled { opacity: .55; cursor: not-allowed; }
 .decision-form, .decision-confirm { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
 .decision-form label { display: grid; flex: 1 1 100%; gap: 6px; color: #334155; font-size: 10px; font-weight: 600; }
-.decision-form textarea, .operations-form textarea, .operations-form select, .hospital-account-form input, .hospital-account-form select { width: 100%; min-height: 40px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--ink); }
+.decision-form textarea, .operations-form textarea, .operations-form select, .operations-form input, .hospital-account-form input, .hospital-account-form select { width: 100%; min-height: 40px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--ink); }
 .decision-form textarea, .operations-form textarea { min-height: 80px; resize: vertical; }
 .decision-confirm p { flex: 1 1 100%; margin: 0; color: #334155; font-size: 10px; }
 .operations-form, .hospital-account-form { display: grid; gap: 13px; margin-top: 14px; }
 .operations-form label, .hospital-account-form label { display: grid; gap: 6px; color: #334155; font-size: 10px; font-weight: 600; }
 .operations-form select, .hospital-account-form select { min-height: 42px; }
+.demo-tracking-panel .notice-banner { margin: 14px 0 0; }
+.demo-tracking-details { display: grid; gap: 7px; }
 .hospital-name { margin: 17px 0 4px; color: var(--ink); font-size: 14px; font-weight: 700; }
 .hospital-data-timestamp { margin: 15px 0 0; color: var(--muted); font-size: 9px; }
 .request-notes-field { display: grid; gap: 6px; margin-top: 12px; color: #475569; font-size: 9px; font-weight: 600; }
@@ -300,6 +302,9 @@ h1 { margin: 0; color: var(--ink); font-size: 27px; font-weight: 720; letter-spa
 .hospital-account-form { max-width: 520px; }
 .hospital-account-form input { min-height: 42px; }
 .hospital-success { padding: 11px; border: 1px solid #bbf7d0; border-radius: 9px; background: var(--green-soft); color: var(--green-ink); font-size: 11px; }
+.hospital-account-workspace { display: grid; gap: 16px; }
+.application-review-note { display: grid; gap: 6px; margin: 12px 0; color: #334155; font-size: 10px; font-weight: 600; }
+.application-review-note textarea { min-height: 68px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; resize: vertical; color: var(--ink); }
 
 @media (max-width: 900px) {
   .hospital-columns { grid-template-columns: 1fr; }

@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rescuelpulse_ai/models/detection_history_record.dart';
+import 'package:rescuelpulse_ai/models/incident_status_snapshot.dart';
 import 'package:rescuelpulse_ai/models/victim_assessment_input.dart';
 import 'package:rescuelpulse_ai/services/api_service.dart';
 import 'package:rescuelpulse_ai/services/emergency_workflow.dart';
@@ -16,6 +19,7 @@ void main() {
 
     EmergencyWorkflow createWorkflow({
       FakeLocationPlatform? locationPlatform,
+      bool backgroundSubmissionPending = false,
     }) =>
         EmergencyWorkflow(
           event: testDetection(),
@@ -25,6 +29,7 @@ void main() {
           ),
           historyStore: history,
           outboxStore: outbox,
+          backgroundSubmissionPending: backgroundSubmissionPending,
         );
 
     setUp(() {
@@ -52,8 +57,34 @@ void main() {
       expect(history.records.single.status, DetectionRecordStatus.cancelled);
     });
 
+    test('background detection cancellation reconciles an uncertain create',
+        () async {
+      workflow = createWorkflow(backgroundSubmissionPending: true);
+      api.createError = Exception('network unavailable');
+      workflow.start();
+      await workflow.reportPreparation;
+      api.createError = null;
+
+      await workflow.cancel();
+
+      expect(api.createRequests, 2);
+      expect(api.clientRequestIds, ['event-1', 'event-1']);
+      expect(api.cancelRequests, 1);
+      expect(api.confirmRequests, 0);
+      expect(workflow.verificationStatus, 'cancelled');
+      expect(outbox.reports, isEmpty);
+    });
+
     test('requesting help creates a pending report then confirms it', () async {
       workflow.start();
+      await workflow.reportPreparation;
+      api.hospitalRequests = [
+        const HospitalRequestStatus(
+          hospitalId: 7,
+          hospitalName: 'Verified Test Hospital',
+          status: 'pending',
+        ),
+      ];
 
       await workflow.requestHelp();
 
@@ -61,6 +92,95 @@ void main() {
       expect(api.confirmRequests, 1);
       expect(workflow.status, DetectionRecordStatus.confirmed);
       expect(workflow.location?.latitude, 12.9716);
+      expect(api.statusRequests, greaterThan(0));
+      expect(workflow.hospitalRequests.single.hospitalId, 7);
+    });
+
+    test('concurrent help requests submit confirmation only once', () async {
+      workflow.start();
+      await workflow.reportPreparation;
+      final gate = Completer<void>();
+      api.confirmGate = gate;
+
+      final firstRequest = workflow.requestHelp();
+      await Future<void>.delayed(Duration.zero);
+      final duplicateRequest = workflow.requestHelp();
+
+      expect(workflow.isConfirming, isTrue);
+      expect(api.confirmRequests, 1);
+      gate.complete();
+      await Future.wait([firstRequest, duplicateRequest]);
+
+      expect(api.confirmRequests, 1);
+      expect(workflow.verificationStatus, 'confirmed');
+    });
+
+    test('stale pending status response cannot overwrite confirmation',
+        () async {
+      workflow.start();
+      await workflow.reportPreparation;
+      final stalePending = Completer<IncidentStatusSnapshot>();
+      api.nextStatusResponse = stalePending;
+      final refresh = workflow.refreshServerStatus();
+      await Future<void>.delayed(Duration.zero);
+
+      final confirmation = workflow.requestHelp();
+      await Future<void>.delayed(Duration.zero);
+      stalePending.complete(
+        const IncidentStatusSnapshot(
+          id: 45,
+          status: 'verification_pending',
+          verificationStatus: 'pending',
+        ),
+      );
+      await Future.wait([refresh, confirmation]);
+
+      expect(workflow.status, DetectionRecordStatus.confirmed);
+      expect(workflow.verificationStatus, 'confirmed');
+      expect(history.records.single.status, DetectionRecordStatus.confirmed);
+    });
+
+    test('confirmation API failure remains visible and unconfirmed', () async {
+      workflow.start();
+      await workflow.reportPreparation;
+      api.confirmError = Exception('connection unavailable');
+
+      await expectLater(workflow.requestHelp(), throwsA(isA<Exception>()));
+
+      expect(workflow.isConfirming, isFalse);
+      expect(workflow.verificationStatus, 'pending');
+      expect(workflow.actionError, contains('connection unavailable'));
+    });
+
+    test('confirmation timeout reports uncertain server outcome', () async {
+      workflow.start();
+      await workflow.reportPreparation;
+      api.confirmError = TimeoutException('test timeout');
+
+      await expectLater(workflow.requestHelp(), throwsA(isA<Exception>()));
+
+      expect(workflow.isConfirming, isFalse);
+      expect(workflow.verificationStatus, 'pending');
+      expect(workflow.actionError, contains('request timed out'));
+      expect(workflow.actionError, contains('Check the incident status'));
+    });
+
+    test('backend follow-up failure is not presented as confirmed', () async {
+      workflow.start();
+      await workflow.reportPreparation;
+      api.confirmError = ApiException(
+        'Incident confirm failed',
+        500,
+        Uri.parse('http://localhost/api/v1/incidents/45/confirm'),
+        detail: 'hospital matching failed',
+      );
+
+      await expectLater(workflow.requestHelp(), throwsA(isA<Exception>()));
+
+      expect(workflow.status, DetectionRecordStatus.pending);
+      expect(workflow.verificationStatus, 'pending');
+      expect(workflow.actionError, contains('HTTP 500'));
+      expect(workflow.actionError, contains('hospital matching failed'));
     });
 
     test('no response never confirms the pending report', () async {
@@ -75,7 +195,8 @@ void main() {
       expect(history.records.single.status, DetectionRecordStatus.unanswered);
     });
 
-    test('backend verification expires only after its deadline', () async {
+    test('deadline refreshes server state without locally expiring incident',
+        () async {
       api.verificationExpiresAt =
           DateTime.now().toUtc().subtract(const Duration(seconds: 1));
       workflow.start();
@@ -83,10 +204,12 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       await workflow.checkVerificationExpiry();
 
-      expect(api.expireRequests, 1);
+      expect(api.expireRequests, 0);
       expect(api.confirmRequests, 0);
-      expect(workflow.status, DetectionRecordStatus.expired);
-      expect(history.records.single.status, DetectionRecordStatus.expired);
+      expect(api.statusRequests, greaterThan(0));
+      expect(workflow.status, DetectionRecordStatus.pending);
+      expect(history.records.single.status, DetectionRecordStatus.pending);
+      expect(workflow.actionError, contains('Waiting for the server'));
     });
 
     test('network failure is saved and only retries after a user action',
@@ -125,7 +248,8 @@ void main() {
       api.createError = null;
       await workflow.retrySubmission();
 
-      expect(api.clientRequestIds, ['event-1', 'event-1']);
+      expect(api.clientRequestIds, ['event-1', 'event-1', 'event-1']);
+      expect(api.createRequests, 3);
       expect(api.cancelRequests, 1);
       expect(api.confirmRequests, 0);
       expect(workflow.verificationStatus, 'cancelled');

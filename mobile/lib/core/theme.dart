@@ -7,6 +7,7 @@ abstract final class RescueColors {
   static const safeBackground = Color(0xFFDCFCE7);
   static const safeText = Color(0xFF166534);
   static const red = Color(0xFFDC2626);
+  static const blue = Color(0xFF2563EB);
   static const dangerBackground = Color(0xFFFEE2E2);
   static const amber = Color(0xFFF59E0B);
   static const warningBackground = Color(0xFFFEF3C7);

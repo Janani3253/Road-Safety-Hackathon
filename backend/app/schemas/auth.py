@@ -10,6 +10,7 @@ class UserRegister(BaseModel):
     password: str = Field(min_length=12, max_length=128)
     emergency_contact_name: str = Field(min_length=2, max_length=150)
     emergency_contact_phone: str = Field(min_length=8, max_length=16)
+    emergency_contact_consent: bool = False
 
     @field_validator("phone_number", "emergency_contact_phone")
     @classmethod
@@ -30,17 +31,40 @@ class UserRegister(BaseModel):
     @field_validator("password")
     @classmethod
     def validate_password(cls, value: str) -> str:
-        if len(value.encode("utf-8")) > 72:
-            raise ValueError("Password must not exceed 72 UTF-8 bytes")
-        if not re.search(r"[A-Z]", value):
-            raise ValueError("Password must contain an uppercase letter")
-        if not re.search(r"[a-z]", value):
-            raise ValueError("Password must contain a lowercase letter")
-        if not re.search(r"[0-9]", value):
-            raise ValueError("Password must contain a number")
-        if not re.search(r"[^A-Za-z0-9]", value):
-            raise ValueError("Password must contain a symbol")
-        return value
+        return validate_password_strength(value)
+
+
+class AdminBootstrapCreate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=150)
+    email: EmailStr
+    password: str = Field(min_length=12, max_length=128)
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if not normalized:
+            raise ValueError("Name is required")
+        return normalized
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        return validate_password_strength(value)
+
+
+def validate_password_strength(value: str) -> str:
+    if len(value.encode("utf-8")) > 72:
+        raise ValueError("Password must not exceed 72 UTF-8 bytes")
+    if not re.search(r"[A-Z]", value):
+        raise ValueError("Password must contain an uppercase letter")
+    if not re.search(r"[a-z]", value):
+        raise ValueError("Password must contain a lowercase letter")
+    if not re.search(r"[0-9]", value):
+        raise ValueError("Password must contain a number")
+    if not re.search(r"[^A-Za-z0-9]", value):
+        raise ValueError("Password must contain a symbol")
+    return value
 
 
 class UserLogin(BaseModel):
@@ -63,3 +87,4 @@ class UserRead(BaseModel):
     role: str
     is_active: bool
     hospital_id: int | None = None
+    emergency_contact_consent: bool = False

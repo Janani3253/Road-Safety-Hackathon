@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../core/theme.dart';
 import '../widgets/pulse_mark.dart';
-import 'auth_screen.dart';
+import 'registration_choice_screen.dart';
 
 class WelcomeScreen extends StatelessWidget {
   const WelcomeScreen({super.key});
@@ -11,78 +11,92 @@ class WelcomeScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(26, 22, 26, 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  PulseMark(size: 36),
-                  SizedBox(width: 11),
-                  Text(
-                    'RescuePulse AI',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                  ),
-                ],
-              ),
-              const Spacer(),
-              const _WelcomeIllustration(),
-              const SizedBox(height: 34),
-              Text(
-                'Help is closer\nthan ever.',
-                style: Theme.of(context).textTheme.displaySmall?.copyWith(
-                      color: RescueColors.text,
-                      height: 1.12,
-                      fontSize: 38,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -1.6,
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(26, 22, 26, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    PulseMark(size: 36),
+                    SizedBox(width: 11),
+                    Expanded(
+                      child: Text(
+                        'RescuePulse AI',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
-              ),
-              const SizedBox(height: 15),
-              const Text(
-                'A connected foundation for faster, coordinated emergency response.',
-                style: TextStyle(
-                  color: RescueColors.secondaryText,
-                  fontSize: 14,
-                  height: 1.65,
+                  ],
                 ),
-              ),
-              const SizedBox(height: 25),
-              const _PreviewTag(),
-              const Spacer(),
-              SizedBox(
-                width: double.infinity,
-                height: 54,
-                child: FilledButton(
-                  onPressed: () => Navigator.of(context).pushReplacement(
-                    MaterialPageRoute<void>(
-                      builder: (_) => const AuthScreen(),
-                    ),
-                  ),
-                  child: const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text('Enter response center'),
-                      SizedBox(width: 9),
-                      Icon(Icons.arrow_forward_rounded, size: 18),
-                    ],
-                  ),
+                const SizedBox(height: 32),
+                const _WelcomeIllustration(),
+                const SizedBox(height: 34),
+                Text(
+                  'Help is closer\nthan ever.',
+                  style: Theme.of(context).textTheme.displaySmall?.copyWith(
+                        color: RescueColors.text,
+                        height: 1.12,
+                        fontSize: 38,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -1.6,
+                      ),
                 ),
-              ),
-              const SizedBox(height: 14),
-              const Center(
-                child: Text(
-                  'MOTION DETECTION PROTOTYPE  ·  PHASE 3',
+                const SizedBox(height: 15),
+                const Text(
+                  'A connected foundation for faster, coordinated emergency response.',
                   style: TextStyle(
                     color: RescueColors.secondaryText,
-                    fontSize: 9,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.35,
+                    fontSize: 14,
+                    height: 1.65,
                   ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 25),
+                const _PreviewTag(),
+                const SizedBox(height: 32),
+                SizedBox(
+                  width: double.infinity,
+                  height: 54,
+                  child: FilledButton(
+                    onPressed: () => Navigator.of(context).pushReplacement(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const RegistrationChoiceScreen(),
+                      ),
+                    ),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            'Enter response center',
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                        SizedBox(width: 9),
+                        Icon(Icons.arrow_forward_rounded, size: 18),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                const Center(
+                  child: Text(
+                    'MOTION DETECTION PROTOTYPE  ·  PHASE 3',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: RescueColors.secondaryText,
+                      fontSize: 9,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.35,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -201,15 +215,17 @@ class _PreviewTag extends StatelessWidget {
         border: Border.all(color: const Color(0xFFBBF7D0)),
         borderRadius: BorderRadius.circular(7),
       ),
-      child: const Row(
-        mainAxisSize: MainAxisSize.min,
+      child: Row(
         children: [
-          Icon(Icons.info_outline_rounded,
+          const Icon(Icons.info_outline_rounded,
               size: 14, color: RescueColors.safeText),
-          SizedBox(width: 7),
-          Text(
-            'Prototype detection · no automatic emergency calls',
-            style: TextStyle(color: RescueColors.safeText, fontSize: 10),
+          const SizedBox(width: 7),
+          const Expanded(
+            child: Text(
+              'Prototype detection · no automatic emergency calls',
+              softWrap: true,
+              style: TextStyle(color: RescueColors.safeText, fontSize: 10),
+            ),
           ),
         ],
       ),

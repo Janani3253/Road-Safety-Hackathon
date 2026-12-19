@@ -15,6 +15,7 @@ class FakeLocationPlatform implements LocationPlatform {
   DeviceLocationPermission permission = DeviceLocationPermission.granted;
   DeviceLocationPermission requestedPermission =
       DeviceLocationPermission.granted;
+  bool backgroundPermissionGranted = true;
   LocationFix fix = const LocationFix(
     latitude: 12.9716,
     longitude: 77.5946,
@@ -37,6 +38,12 @@ class FakeLocationPlatform implements LocationPlatform {
   @override
   Future<DeviceLocationPermission> requestPermission() async =>
       requestedPermission;
+
+  @override
+  Future<bool> hasBackgroundPermission() async => backgroundPermissionGranted;
+
+  @override
+  Future<bool> openAppSettings() async => true;
 }
 
 class FakeIncidentApi implements IncidentApi {
@@ -46,6 +53,9 @@ class FakeIncidentApi implements IncidentApi {
   int expireRequests = 0;
   int statusRequests = 0;
   int assessmentRequests = 0;
+  Completer<void>? confirmGate;
+  Completer<IncidentStatusSnapshot>? nextStatusResponse;
+  List<HospitalRequestStatus> hospitalRequests = [];
   final List<String> clientRequestIds = [];
   Exception? createError;
   Exception? confirmError;
@@ -80,16 +90,24 @@ class FakeIncidentApi implements IncidentApi {
   Future<IncidentStatusSnapshot> getIncidentStatus(int incidentId) async {
     statusRequests++;
     if (statusError != null) throw statusError!;
+    final deferredResponse = nextStatusResponse;
+    if (deferredResponse != null) {
+      nextStatusResponse = null;
+      return deferredResponse.future;
+    }
     return IncidentStatusSnapshot(
       id: incidentId,
       status: currentStatus,
       verificationStatus: currentVerificationStatus,
+      hospitalRequests: hospitalRequests,
     );
   }
 
   @override
   Future<IncidentStatusSnapshot> confirmIncident(int incidentId) async {
     confirmRequests++;
+    final gate = confirmGate;
+    if (gate != null) await gate.future;
     if (confirmError != null) throw confirmError!;
     currentStatus = 'verified';
     currentVerificationStatus = 'confirmed';
@@ -97,6 +115,7 @@ class FakeIncidentApi implements IncidentApi {
       id: incidentId,
       status: currentStatus,
       verificationStatus: currentVerificationStatus,
+      hospitalRequests: hospitalRequests,
     );
   }
 

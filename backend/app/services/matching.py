@@ -6,11 +6,17 @@ from typing import Protocol, TypeVar
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.demo import (
+    DEMO_AMBULANCE_PREFIX,
+    DEMO_HOSPITAL_PREFIX,
+    DEMO_INCIDENT_MARKER,
+)
 from app.core.config import get_settings
 from app.models.ambulance import Ambulance
 from app.models.hospital import Hospital
 from app.models.incident import Incident
 from app.models.victim_assessment import VictimAssessment
+from app.models.user import User
 from app.schemas.matching import (
     AmbulanceMatchingResponse,
     AmbulanceRecommendation,
@@ -52,6 +58,10 @@ class _RouteAwareCandidate(Protocol):
 
 
 _CandidateT = TypeVar("_CandidateT", bound=_RouteAwareCandidate)
+
+
+def _is_demo_incident(incident: Incident) -> bool:
+    return (incident.notes or "").startswith(DEMO_INCIDENT_MARKER)
 
 
 def _get_match_context(
@@ -230,6 +240,13 @@ def _ambulance_candidates(
     ambulances = db.scalars(select(Ambulance).order_by(Ambulance.id)).all()
     for ambulance in ambulances:
         reasons: list[str] = []
+        if ambulance.vehicle_number.startswith(DEMO_AMBULANCE_PREFIX) and not (
+            settings.demo_mode_enabled and _is_demo_incident(incident)
+        ):
+            reasons.append(
+                "DEMO ambulances are excluded unless demo mode and a DEMO ONLY "
+                "incident are explicitly enabled."
+            )
         if ambulance.status != "available":
             reasons.append(
                 "Ambulance status is not explicitly 'available'; "
@@ -369,6 +386,7 @@ def _hospital_candidates(
     *,
     limit: int,
     now: datetime,
+    use_route_estimates: bool = True,
 ) -> tuple[list[HospitalRecommendation], list[ExcludedCandidate], list[str]]:
     settings = get_settings()
     origin = _incident_coordinates(incident)
@@ -389,6 +407,23 @@ def _hospital_candidates(
 
     for hospital in hospitals:
         reasons: list[str] = []
+        if hospital.name.startswith(DEMO_HOSPITAL_PREFIX) and not (
+            settings.demo_mode_enabled and _is_demo_incident(incident)
+        ):
+            reasons.append(
+                "DEMO hospitals are excluded unless demo mode and a DEMO ONLY "
+                "incident are explicitly enabled."
+            )
+        if not hospital.is_verified:
+            reasons.append("Hospital has not been explicitly verified by an administrator.")
+        if db.scalar(
+            select(User.id).where(
+                User.hospital_id == hospital.id,
+                User.role == "hospital",
+                User.is_active.is_(True),
+            ).limit(1)
+        ) is None:
+            reasons.append("Hospital has no active hospital operations account.")
         if hospital.status != "active":
             reasons.append("Hospital record is not explicitly active.")
         readiness = hospital.emergency_department_status
@@ -468,7 +503,11 @@ def _hospital_candidates(
             )
             continue
 
-        route = estimate_route(*origin, latitude, longitude)
+        route = (
+            estimate_route(*origin, latitude, longitude)
+            if use_route_estimates
+            else None
+        )
         route_metrics = _route_metrics(route)
         road_distance_km = (
             round(route_metrics[0] / 1000, 2)
@@ -583,11 +622,20 @@ def get_ambulance_recommendations(
 
 
 def get_hospital_recommendations(
-    db: Session, incident_id: int, *, limit: int = 10
+    db: Session,
+    incident_id: int,
+    *,
+    limit: int = 10,
+    use_route_estimates: bool = True,
 ) -> HospitalMatchingResponse:
     incident, assessment = _get_match_context(db, incident_id)
     recommendations, excluded, warnings = _hospital_candidates(
-        db, incident, assessment, limit=limit, now=datetime.now(UTC)
+        db,
+        incident,
+        assessment,
+        limit=limit,
+        now=datetime.now(UTC),
+        use_route_estimates=use_route_estimates,
     )
     return HospitalMatchingResponse(
         incident_id=incident.id,

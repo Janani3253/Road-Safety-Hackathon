@@ -4,6 +4,10 @@ class AppConfig {
   AppConfig._();
 
   static const _configuredApiBaseUrl = String.fromEnvironment('API_BASE_URL');
+  static const demoModeEnabled = bool.fromEnvironment(
+    'DEMO_MODE_ENABLED',
+    defaultValue: false,
+  );
 
   static String get apiBaseUrl => resolveApiBaseUrl(
         explicitUrl: _configuredApiBaseUrl,
@@ -51,7 +55,7 @@ class AppConfig {
   static final rotationThreshold = _positiveThreshold(_rotationThreshold, 3);
   static const _emergencyCountdownSeconds = int.fromEnvironment(
     'EMERGENCY_COUNTDOWN_SECONDS',
-    defaultValue: 30,
+    defaultValue: 60,
   );
   static final emergencyCountdownSeconds =
       _emergencyCountdownSeconds.clamp(5, 120).toInt();

@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   acknowledgeHospitalRequest,
+  advanceDemoTracking,
+  assignHospitalAmbulance,
+  createDemoAmbulance,
   fetchHospitalOperations,
   respondToHospitalRequest,
   updateHospitalOperations,
@@ -22,12 +25,16 @@ export function HospitalOperationsPage() {
   const [busy, setBusy] = useState(false);
   const [departmentStatus, setDepartmentStatus] = useState<DepartmentStatus>("");
   const [facilitiesText, setFacilitiesText] = useState("");
+  const [demoVehicleNumber, setDemoVehicleNumber] = useState("DEMO-AMB-01");
+  const [demoLatitude, setDemoLatitude] = useState("");
+  const [demoLongitude, setDemoLongitude] = useState("");
   const [operationsDirty, setOperationsDirty] = useState(false);
   const [selectedDecision, setSelectedDecision] = useState<{
     requestId: number;
     decision: Decision;
   } | null>(null);
   const [decisionText, setDecisionText] = useState("");
+  const [selectedAmbulances, setSelectedAmbulances] = useState<Record<number, string>>({});
   const refreshInProgress = useRef(false);
 
   async function refresh() {
@@ -56,6 +63,16 @@ export function HospitalOperationsPage() {
     setDepartmentStatus(overview.hospital.emergency_department_status ?? "");
     setFacilitiesText((overview.hospital.facilities ?? []).join(", "));
   }, [overview, operationsDirty]);
+
+  useEffect(() => {
+    if (!overview) return;
+    if (!demoLatitude && overview.hospital.latitude != null) {
+      setDemoLatitude(String(overview.hospital.latitude));
+    }
+    if (!demoLongitude && overview.hospital.longitude != null) {
+      setDemoLongitude(String(overview.hospital.longitude));
+    }
+  }, [overview, demoLatitude, demoLongitude]);
 
   async function acknowledge(requestId: number) {
     setBusy(true);
@@ -87,6 +104,56 @@ export function HospitalOperationsPage() {
       await refresh();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not submit the response.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function assignAmbulance(requestId: number) {
+    const ambulanceId = Number(selectedAmbulances[requestId]);
+    if (!ambulanceId) {
+      setError("Select an available ambulance first.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await assignHospitalAmbulance(requestId, ambulanceId);
+      setSelectedAmbulances((current) => ({ ...current, [requestId]: "" }));
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not assign this ambulance.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addDemoAmbulance(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await createDemoAmbulance({
+        vehicle_number: demoVehicleNumber.trim(),
+        latitude: Number(demoLatitude),
+        longitude: Number(demoLongitude),
+      });
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not create the demo ambulance.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function advanceTracking(requestId: number) {
+    setBusy(true);
+    setError("");
+    try {
+      await advanceDemoTracking(requestId);
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not advance demo tracking.");
     } finally {
       setBusy(false);
     }
@@ -153,6 +220,56 @@ export function HospitalOperationsPage() {
             ))}
           </section>
 
+          <section className="panel demo-tracking-panel">
+            <div className="panel-heading">
+              <div>
+                <h2>DEMO GPS simulation</h2>
+                <p>Synthetic coordinates only. Requires DEMO_MODE_ENABLED on an isolated demo backend.</p>
+              </div>
+            </div>
+            <div className="notice-banner" role="note">
+              This is not a real ambulance, live GPS feed, road route, or dispatch. Do not use for emergency response.
+            </div>
+            <form className="operations-form" onSubmit={(event) => void addDemoAmbulance(event)}>
+              <label>
+                Demo vehicle label
+                <input
+                  required
+                  maxLength={64}
+                  value={demoVehicleNumber}
+                  onChange={(event) => setDemoVehicleNumber(event.target.value)}
+                />
+              </label>
+              <label>
+                Starting latitude
+                <input
+                  type="number"
+                  required
+                  min={-90}
+                  max={90}
+                  step="any"
+                  value={demoLatitude}
+                  onChange={(event) => setDemoLatitude(event.target.value)}
+                />
+              </label>
+              <label>
+                Starting longitude
+                <input
+                  type="number"
+                  required
+                  min={-180}
+                  max={180}
+                  step="any"
+                  value={demoLongitude}
+                  onChange={(event) => setDemoLongitude(event.target.value)}
+                />
+              </label>
+              <button className="secondary-button" type="submit" disabled={busy}>
+                {busy ? "Creating…" : "Create DEMO ambulance"}
+              </button>
+            </form>
+          </section>
+
           <div className="hospital-columns">
             <section className="panel hospital-requests-panel">
               <div className="panel-heading">
@@ -165,7 +282,7 @@ export function HospitalOperationsPage() {
               {overview.requests.length === 0 ? (
                 <div className="empty-state">
                   <h3>No hospital requests</h3>
-                  <p>Dispatcher-approved requests addressed to this hospital will appear here.</p>
+                  <p>Automatic or dispatcher-created requests addressed to this hospital will appear here.</p>
                 </div>
               ) : (
                 <div className="hospital-request-list">
@@ -182,7 +299,13 @@ export function HospitalOperationsPage() {
                       </div>
                       <dl className="detail-list">
                         <div><dt>Incident status</dt><dd>{request.incident.status.replace(/_/g, " ")}</dd></div>
+                        <div><dt>Severity</dt><dd>{request.incident.severity.toUpperCase()}</dd></div>
                         <div><dt>Location</dt><dd>{request.incident.location_description ?? "Not recorded"}</dd></div>
+                        <div><dt>GPS coordinates</dt><dd>
+                          {request.incident.latitude == null || request.incident.longitude == null
+                            ? "Not recorded"
+                            : `${request.incident.latitude.toFixed(5)}, ${request.incident.longitude.toFixed(5)}`}
+                        </dd></div>
                         <div><dt>Victims reported</dt><dd>{request.incident.assessment?.total_victim_count ?? request.incident.victim_count}</dd></div>
                         {request.incident.assessment ? (
                           <>
@@ -195,6 +318,43 @@ export function HospitalOperationsPage() {
                       {request.request_notes ? <p className="hospital-request-note"><strong>Dispatcher note:</strong> {request.request_notes}</p> : null}
                       {request.response_reason ? <p className="hospital-request-note"><strong>Response:</strong> {request.response_reason}</p> : null}
                       {request.information_request ? <p className="hospital-request-note"><strong>Information requested:</strong> {request.information_request}</p> : null}
+                      {request.assigned_ambulance ? (
+                        <p className="hospital-request-note">
+                          <strong>Assigned ambulance:</strong> {request.assigned_ambulance}
+                          {request.assignment_status ? ` · ${request.assignment_status.replace(/_/g, " ")}` : ""}
+                          {request.assignment_created_at ? ` · assigned ${new Date(request.assignment_created_at).toLocaleString()}` : ""}
+                        </p>
+                      ) : null}
+                      {request.ambulance_location_updated_at ? (
+                        <p className="hospital-request-note">
+                          <strong>Last ambulance location update:</strong>{" "}
+                          {new Date(request.ambulance_location_updated_at).toLocaleString()}
+                        </p>
+                      ) : null}
+                      {request.demo_tracking ? (
+                        <div className="demo-tracking-details">
+                          <p className="hospital-request-note">
+                            <strong>DEMO GPS SIMULATION — NOT LIVE TRACKING</strong>
+                          </p>
+                          <p className="hospital-request-note">
+                            Synthetic position: {request.assigned_ambulance_latitude?.toFixed(5) ?? "—"},{" "}
+                            {request.assigned_ambulance_longitude?.toFixed(5) ?? "—"}
+                            {request.distance_to_incident_km == null
+                              ? ""
+                              : ` · ${request.distance_to_incident_km.toFixed(2)} km direct-line distance`}
+                          </p>
+                          {request.status === "accepted" ? (
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void advanceTracking(request.id)}
+                            >
+                              Advance DEMO vehicle one step
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
                       {request.status === "pending" && !request.delivered_at ? (
                         <button className="primary-button" type="button" disabled={busy} onClick={() => void acknowledge(request.id)}>
                           Acknowledge receipt
@@ -214,6 +374,45 @@ export function HospitalOperationsPage() {
                             setSelectedDecision({ requestId: request.id, decision: "rejected" });
                             setDecisionText("");
                           }}>Reject request</button>
+                        </div>
+                      ) : null}
+                      {request.status === "accepted" && !request.assigned_ambulance ? (
+                        <div className="hospital-response-actions">
+                          {overview.available_ambulances.length === 0 ? (
+                            <p className="inline-status">No available hospital-owned ambulances are recorded.</p>
+                          ) : (
+                            <>
+                              <label>
+                                Available ambulance
+                                <select
+                                  value={selectedAmbulances[request.id] ?? ""}
+                                  onChange={(event) => setSelectedAmbulances((current) => ({
+                                    ...current,
+                                    [request.id]: event.target.value,
+                                  }))}
+                                >
+                                  <option value="">Select ambulance</option>
+                                  {overview.available_ambulances.map((ambulance) => (
+                                    <option key={ambulance.id} value={ambulance.id}>
+                                      {ambulance.vehicle_number}
+                                      {ambulance.demo_tracking ? " · DEMO ONLY" : ""}
+                                      {ambulance.location_updated_at
+                                        ? ` · GPS ${new Date(ambulance.location_updated_at).toLocaleTimeString()}`
+                                        : ""}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <button
+                                className="primary-button"
+                                type="button"
+                                disabled={busy || !selectedAmbulances[request.id]}
+                                onClick={() => void assignAmbulance(request.id)}
+                              >
+                                Assign ambulance
+                              </button>
+                            </>
+                          )}
                         </div>
                       ) : null}
                       {selectedDecision?.requestId === request.id &&
@@ -250,7 +449,11 @@ export function HospitalOperationsPage() {
                 <div><h2>Operational readiness</h2><p>Only fields currently supported by RescuePulse</p></div>
               </div>
               <p className="hospital-name">{overview.hospital.name}</p>
-              <p className="inline-status">{overview.hospital.address ?? "Address not recorded"}</p>
+              <p className="inline-status">
+                {[overview.hospital.address, overview.hospital.city, overview.hospital.state, overview.hospital.postal_code]
+                  .filter(Boolean)
+                  .join(", ") || "Address not recorded"}
+              </p>
               <form className="operations-form" onSubmit={(event) => void saveOperations(event)}>
                 <label>
                   Emergency department status

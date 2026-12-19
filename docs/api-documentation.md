@@ -28,7 +28,7 @@ Returns HTTP `503` and a descriptive error if the database cannot be reached.
 
 ### `POST /api/v1/incidents`
 
-Creates an accident report with pending verification. Coordinates are required and range-checked. Verification expiration is set from `INCIDENT_VERIFICATION_TIMEOUT_MINUTES` (default: 5).
+Creates an accident report with pending verification. Coordinates are required and range-checked. Verification deadline is 60 seconds after creation. The backend worker, not the mobile countdown, is authoritative for deadline handling.
 
 ```json
 {
@@ -72,9 +72,10 @@ Example response:
   "reported_at": "2026-12-16T16:30:00Z",
   "detection_source": "manual_report",
   "verification_status": "pending",
-  "verification_expires_at": "2026-12-16T16:35:00Z",
+  "verification_expires_at": "2026-12-16T16:31:00Z",
   "verified_at": null,
   "verification_expired_at": null,
+  "auto_escalated_at": null,
   "cancelled_at": null,
   "severity": "high",
   "notes": "Caller report",
@@ -114,11 +115,11 @@ Cancellation is allowed from active states. Invalid transitions return `409 Conf
 
 ### Verification
 
-- `POST /api/v1/incidents/{incident_id}/confirm` confirms a pending report before its verification deadline and sets `verified_at`.
-- `POST /api/v1/incidents/{incident_id}/cancel` cancels a pending false alarm.
-- `POST /api/v1/incidents/{incident_id}/expire` marks verification `expired` only after the configured deadline and sets `verification_expired_at`. The incident is closed as `cancelled`; expiration is **not** treated as proof that an accident occurred.
+- `POST /api/v1/incidents/{incident_id}/confirm` confirms a pending report before the 60-second verification deadline and sets `verified_at`.
+- `POST /api/v1/incidents/{incident_id}/cancel` cancels a pending false alarm before the deadline. The server deadline wins if cancellation arrives after it.
+- `POST /api/v1/incidents/{incident_id}/expire` is a compatibility endpoint that triggers server deadline processing when due; a due pending report is automatically escalated and receives `auto_escalated_at`. It is not marked expired or silently cancelled.
 
-For mobile sensor alerts, the app requests explicit user confirmation before calling `/confirm`. The countdown expiring without a response leaves the incident pending; the app calls `/expire` only at the server-provided deadline. There is no backend scheduler, so if the app process is stopped before the deadline, an authorized workflow must call `/expire`.
+For mobile sensor alerts, the app requests explicit user confirmation before calling `/confirm`. A separate database-backed backend worker polls for due pending incidents, locks eligible rows, and escalates them once independent of the client countdown. A server-side automatic escalation is distinguishable from a user-confirmed incident through `auto_escalated_at`; it is not a human assessment or proof of dispatch.
 
 ### Victim assessments
 
@@ -137,6 +138,15 @@ For mobile sensor alerts, the app requests explicit user confirmation before cal
 ```
 
 Counts must be non-negative, and conscious plus unconscious counts cannot exceed total. Assessment fields are for information collection only; the system does not generate medical diagnoses or treatment advice. Recording an assessment updates the incident victim count.
+
+### Emergency-contact SMS status
+
+The backend creates an SMS delivery record after manual or automatic confirmation only when the reporter has explicitly consented and has a stored emergency-contact number. Delivery records can be read by the incident reporter, a dispatcher, or an administrator:
+
+- `GET /api/v1/sms/incidents/{incident_id}/deliveries`
+- `POST /api/v1/sms/webhooks/twilio/{delivery_id}` (provider callback; signature validated)
+
+Twilio submission is disabled unless `SMS_PROVIDER=twilio`, server-side Twilio credentials, a sender number, and the externally reachable `SMS_WEBHOOK_BASE_URL` are configured. `submitted` means the provider accepted the request; only a valid callback may mark it `delivered`. Missing consent/contact or provider configuration is recorded as suppressed/not configured. Tests mock provider HTTP and do not send real messages.
 
 An assessor may optionally provide `required_facilities` as logistical facility identifiers (for example `["trauma_center"]`). This is explicitly reported matching input, not a medical diagnosis or an inferred treatment need. Existing assessments with no value remain valid.
 
@@ -191,6 +201,9 @@ Hospital accounts are created only by administrators:
 - `GET /api/v1/hospitals/me/requests`
 - `POST /api/v1/hospitals/me/requests/{request_id}/acknowledge`
 - `POST /api/v1/hospitals/me/requests/{request_id}/response`
+- `POST /api/v1/hospitals/me/requests/{request_id}/ambulance`
+- `POST /api/v1/hospitals/me/demo-ambulances`
+- `POST /api/v1/hospitals/me/requests/{request_id}/demo-tracking/step`
 
 Dispatcher/admin coordination adds:
 
@@ -199,6 +212,21 @@ Dispatcher/admin coordination adds:
 - `GET /api/v1/incidents/{incident_id}/coordination` (includes `hospital_requests`)
 
 Request creation is idempotent per incident and hospital. It requires a confirmed, active incident and is available only to dispatchers/admins. Hospital responses require an authenticated hospital user linked to the addressed hospital. Rejected responses require `response_reason`; information requests require `information_request`. Acceptance requires prior acknowledgment and prevents duplicate/conflicting response updates.
+
+On manual or automatic incident confirmation, the backend may create requests for up to three eligible hospitals using current matching data. A candidate must be active, administrator-verified, have a linked active hospital account, fresh operational data, and meet the existing distance/facility filters. The request asks the hospital to confirm current availability; it does not place a phone call. A hospital user may assign only an available ambulance owned by that hospital to its accepted request. The assignment is persisted and authorization-checked; it does not dispatch a real vehicle.
+
+The two `demo-*` endpoints require `DEMO_MODE_ENABLED=true`, a hospital name
+beginning `DEMO ONLY -`, a vehicle number beginning `DEMO-`, and a request
+created for an incident marked `[DEMO ONLY]`. The ambulance creation request
+accepts a synthetic `vehicle_number`, `latitude`, and `longitude`. A tracking
+step requires an accepted request with an assigned DEMO vehicle and coordinates
+for both vehicle and incident. It persists one simulated coordinate update and
+assignment status, moving at most 1 km directly toward the incident per request
+until the vehicle is marked arrived. This is a clearly labelled direct-line
+simulation—not live GPS, road routing, ETA, or dispatch—and should only be
+enabled against an isolated demo database. The regular hospital request
+response includes DEMO-only tracking fields when applicable; otherwise those
+fields are null/false.
 
 Example hospital response:
 
@@ -249,7 +277,7 @@ Example mock hospital-call request:
 }
 ```
 
-Phase 5 does not dispatch ambulances or contact real hospitals automatically. The dashboard refreshes incident and coordination data every five seconds and does not claim live transport or phone state without a recorded backend event.
+No real ambulance is dispatched and no real hospital is contacted by phone automatically. The dashboard refreshes incident and coordination data every five seconds and displays only persisted backend status.
 
 ## Phase 6 authentication
 
@@ -261,11 +289,38 @@ Current user: `GET /api/v1/auth/me`
 
 Logout: `POST /api/v1/auth/logout`
 
-Send `Authorization: Bearer <access_token>` for protected incident, assessment, matching, map, coordination, and sensitive verification endpoints. JWT roles are `operator`, `dispatcher`, and `admin`. Assignment, hospital selection, and rescue progress require `dispatcher` or `admin`. Mobile account confirmation/cancellation is available to operator accounts.
+### One-time first-admin bootstrap
 
-Mobile registration requires `full_name`, E.164 `phone_number`, `email`, `password`, `emergency_contact_name`, and E.164 `emergency_contact_phone`. Public registration always creates an `operator`; any client-supplied role is ignored. The registration response and `/auth/me` deliberately omit phone and emergency-contact values. Passwords are stored as hashes, not plaintext.
+`POST /api/v1/auth/bootstrap-admin` creates the first active administrator only
+when `ADMIN_BOOTSTRAP_KEY` is configured and no active administrator exists.
+Send the configured value in the `X-Admin-Bootstrap-Key` header:
 
-Incident creation stores the authenticated reporter. Operator access to incident detail, assessment, recommendation, confirmation, cancellation, and expiration endpoints is limited to that reporter. Dispatchers/admins can access all incident records. Alembic revision `20261219_0008` adds a nullable reporter foreign key and index; pre-existing incidents remain unowned and are available only to dispatchers/admins until separately reconciled. The latest read-only check reported the configured database at revision `20261219_0009`; repository head `20261219_0010` is pending approval and was not applied.
+```json
+{
+  "full_name": "Administrator Name",
+  "email": "admin@example.com",
+  "password": "<strong unique password>"
+}
+```
+
+The password uses the existing registration policy (12–128 characters,
+uppercase, lowercase, number, symbol, and no more than 72 UTF-8 bytes). A
+successful request returns `201` with the public user fields only; it does not
+return a password, password hash, or token. An existing account using that
+email or an already active administrator results in `409`. Invalid bootstrap
+credentials return `403`, and the route returns `404` when bootstrap is
+disabled. PostgreSQL transaction advisory locking prevents concurrent
+first-admin creation. After successful setup, remove `ADMIN_BOOTSTRAP_KEY` from
+the backend environment and restart the service; public registration continues
+to create operator accounts only.
+
+Send `Authorization: Bearer <access_token>` for protected incident, assessment, matching, map, coordination, and sensitive verification endpoints. JWT roles are `operator`, `dispatcher`, `admin`, and `hospital`. Dispatcher/admin assignment, hospital selection, and rescue progress use dispatcher routes; hospital users are scoped to their linked hospital's request and ambulance-assignment operations. Mobile account confirmation/cancellation is available to operator accounts.
+
+Mobile registration requires `full_name`, E.164 `phone_number`, `email`, `password`, `emergency_contact_name`, E.164 `emergency_contact_phone`, and the explicit `emergency_contact_consent` choice. Public registration always creates an `operator`; any client-supplied role is ignored. The registration response and `/auth/me` deliberately omit phone and emergency-contact values. SMS sending is disabled by default; when configured, explicit consent is checked both when queuing and immediately before submission. Passwords are stored as hashes, not plaintext.
+
+Hospital applicants submit `POST /api/v1/hospitals/applications`. The endpoint creates only a `pending_verification` application; it does not create an active hospital or login account. An administrator may list applications with `GET /api/v1/hospitals/applications`, approve with `POST /api/v1/hospitals/applications/{application_id}/approve`, or reject with `POST /api/v1/hospitals/applications/{application_id}/reject` and a review reason. Approval creates one hospital-linked account and clears the stored application password hash. Submitted license, readiness, facilities, coordinates, and ambulance counts are applicant-provided and require independent verification; reported ambulance counts are not dispatchable vehicle inventory.
+
+Incident creation stores the authenticated reporter. Operator access to incident detail, assessment, recommendation, confirmation, cancellation, and expiration endpoints is limited to that reporter. Dispatchers/admins can access all incident records. Alembic revision `20261219_0008` adds a nullable reporter foreign key and index; pre-existing incidents remain unowned and are available only to dispatchers/admins until separately reconciled. The last read-only database check reported revision `20261219_0010`; repository revisions `20261219_0011` and `20261219_0012` remain unapplied and require separate review and explicit approval.
 
 The mobile app stores the access token with platform secure storage. On launch it calls `/auth/me`; valid sessions go directly to Home, and 401/403 responses clear the saved token. A network error retains the token and offers retry or sign-in. Logout clears local secure storage. Applying Alembic revision `20261218_0007` adds nullable user contact columns without resetting existing records. Supabase TLS and managed database encryption-at-rest apply; application-layer encryption of contact fields is not configured.
 

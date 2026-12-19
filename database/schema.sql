@@ -8,6 +8,7 @@ CREATE TABLE users (
   phone_number VARCHAR(20),
   emergency_contact_name VARCHAR(150),
   emergency_contact_phone VARCHAR(20),
+  emergency_contact_consent BOOLEAN NOT NULL DEFAULT FALSE,
   password_hash VARCHAR(255) NOT NULL,
   role VARCHAR(40) NOT NULL DEFAULT 'operator',
   hospital_id BIGINT,
@@ -27,8 +28,15 @@ CREATE TABLE users (
 CREATE TABLE hospitals (
   id BIGSERIAL PRIMARY KEY,
   name VARCHAR(180) NOT NULL,
+  registration_license_id VARCHAR(100),
   address VARCHAR(500),
+  city VARCHAR(100),
+  state VARCHAR(100),
+  postal_code VARCHAR(20),
   phone VARCHAR(30),
+  emergency_department_phone VARCHAR(30),
+  reported_ambulance_count INTEGER,
+  is_verified BOOLEAN NOT NULL DEFAULT FALSE,
   latitude NUMERIC(10, 7),
   longitude NUMERIC(10, 7),
   facilities JSON,
@@ -73,6 +81,7 @@ CREATE TABLE incidents (
   verification_expires_at TIMESTAMPTZ,
   verified_at TIMESTAMPTZ,
   verification_expired_at TIMESTAMPTZ,
+  auto_escalated_at TIMESTAMPTZ,
   cancelled_at TIMESTAMPTZ,
   severity VARCHAR(20) NOT NULL DEFAULT 'medium',
   notes TEXT,
@@ -110,6 +119,8 @@ CREATE TABLE incidents (
 CREATE INDEX idx_incidents_status_created ON incidents (status, created_at);
 CREATE INDEX idx_incidents_severity_created ON incidents (severity, created_at);
 CREATE INDEX idx_incidents_verification_status ON incidents (verification_status);
+CREATE INDEX idx_incidents_verification_deadline
+  ON incidents (status, verification_status, verification_expires_at);
 CREATE INDEX idx_incidents_reported_by_user_id ON incidents (reported_by_user_id);
 
 CREATE TABLE ambulances (
@@ -240,3 +251,87 @@ CREATE INDEX idx_hospital_requests_hospital_status
   ON hospital_requests (hospital_id, status, created_at);
 CREATE INDEX idx_hospital_requests_incident_status
   ON hospital_requests (incident_id, status);
+
+CREATE TABLE hospital_applications (
+  id BIGSERIAL PRIMARY KEY,
+  hospital_name VARCHAR(180) NOT NULL,
+  registration_license_id VARCHAR(100),
+  address VARCHAR(500) NOT NULL,
+  city VARCHAR(100) NOT NULL,
+  state VARCHAR(100) NOT NULL,
+  postal_code VARCHAR(20) NOT NULL,
+  phone VARCHAR(30) NOT NULL,
+  emergency_department_phone VARCHAR(30) NOT NULL,
+  administrator_name VARCHAR(150) NOT NULL,
+  email VARCHAR(255) NOT NULL,
+  password_hash VARCHAR(255),
+  latitude NUMERIC(10, 7),
+  longitude NUMERIC(10, 7),
+  facilities JSON,
+  reported_ambulance_count INTEGER NOT NULL DEFAULT 0,
+  emergency_department_status VARCHAR(20),
+  status VARCHAR(30) NOT NULL DEFAULT 'pending_verification',
+  reviewed_by_user_id BIGINT,
+  reviewed_at TIMESTAMPTZ,
+  review_note TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_hospital_applications_email UNIQUE (email),
+  CONSTRAINT ck_hospital_applications_status CHECK (
+    status IN ('pending_verification', 'approved', 'rejected')
+  ),
+  CONSTRAINT ck_hospital_applications_coordinate_pair CHECK (
+    (latitude IS NULL AND longitude IS NULL) OR
+    (latitude IS NOT NULL AND longitude IS NOT NULL)
+  ),
+  CONSTRAINT ck_hospital_applications_latitude CHECK (
+    latitude IS NULL OR latitude BETWEEN -90 AND 90
+  ),
+  CONSTRAINT ck_hospital_applications_longitude CHECK (
+    longitude IS NULL OR longitude BETWEEN -180 AND 180
+  ),
+  CONSTRAINT ck_hospital_applications_ambulance_count CHECK (
+    reported_ambulance_count >= 0
+  ),
+  CONSTRAINT ck_hospital_applications_emergency_status CHECK (
+    emergency_department_status IS NULL OR
+    emergency_department_status IN ('ready', 'limited', 'unavailable')
+  ),
+  CONSTRAINT ck_hospital_applications_resolved_password CHECK (
+    status = 'pending_verification' OR password_hash IS NULL
+  ),
+  CONSTRAINT fk_hospital_applications_reviewer_users
+    FOREIGN KEY (reviewed_by_user_id) REFERENCES users (id) ON DELETE SET NULL
+);
+CREATE INDEX idx_hospital_applications_status_created
+  ON hospital_applications (status, created_at);
+
+CREATE TABLE sms_deliveries (
+  id BIGSERIAL PRIMARY KEY,
+  incident_id BIGINT NOT NULL,
+  contact_user_id BIGINT,
+  provider VARCHAR(30) NOT NULL DEFAULT 'mock',
+  provider_message_id VARCHAR(80),
+  status VARCHAR(30) NOT NULL DEFAULT 'queued',
+  attempt_count BIGINT NOT NULL DEFAULT 0,
+  last_error_code VARCHAR(80),
+  claimed_at TIMESTAMPTZ,
+  submitted_at TIMESTAMPTZ,
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT ck_sms_deliveries_status CHECK (
+    status IN (
+      'queued', 'sending', 'submitted', 'delivered', 'failed', 'undelivered',
+      'suppressed_no_consent', 'suppressed_no_contact', 'not_configured', 'unknown'
+    )
+  ),
+  CONSTRAINT uq_sms_deliveries_incident_contact UNIQUE (incident_id, contact_user_id),
+  CONSTRAINT uq_sms_deliveries_provider_message_id UNIQUE (provider_message_id),
+  CONSTRAINT fk_sms_deliveries_incident_id_incidents
+    FOREIGN KEY (incident_id) REFERENCES incidents (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_sms_deliveries_contact_user_id_users
+    FOREIGN KEY (contact_user_id) REFERENCES users (id) ON DELETE SET NULL
+);
+CREATE INDEX idx_sms_deliveries_status_created
+  ON sms_deliveries (status, created_at);

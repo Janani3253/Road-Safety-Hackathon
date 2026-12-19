@@ -5,3 +5,5 @@ Uri apiUri(String path) {
   final normalizedPath = path.startsWith('/') ? path.substring(1) : path;
   return baseUri.resolve(normalizedPath);
 }
+
+Uri incidentCreateUri() => apiUri('/api/v1/incidents');

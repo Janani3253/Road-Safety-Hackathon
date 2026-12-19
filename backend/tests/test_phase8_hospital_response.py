@@ -1,9 +1,9 @@
 import unittest
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
-from sqlalchemy import BigInteger, create_engine, event
+from sqlalchemy import BigInteger, create_engine, event, select
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -15,8 +15,10 @@ from app.database.session import Base, get_db
 from app.main import api_app, app
 from app.models.ambulance import Ambulance
 from app.models.hospital import Hospital
+from app.models.hospital_application import HospitalApplication
 from app.models.hospital_request import HospitalRequest
 from app.models.incident import Incident
+from app.models.rescue_assignment import RescueAssignment
 from app.models.user import User
 from app.routers.realtime import ConnectionManager
 
@@ -28,6 +30,7 @@ def compile_bigint_for_sqlite(type_, compiler, **kwargs):
 
 class Phase8HospitalResponseTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.previous_demo_mode = os.environ.get("DEMO_MODE_ENABLED")
         os.environ["JWT_SECRET"] = "phase8-test-secret-not-for-production"
         get_settings.cache_clear()
         self.engine = create_engine(
@@ -55,6 +58,10 @@ class Phase8HospitalResponseTests(unittest.TestCase):
         self.now = datetime.now(UTC)
 
     def tearDown(self) -> None:
+        if self.previous_demo_mode is None:
+            os.environ.pop("DEMO_MODE_ENABLED", None)
+        else:
+            os.environ["DEMO_MODE_ENABLED"] = self.previous_demo_mode
         api_app.dependency_overrides.pop(get_db, None)
         api_app.dependency_overrides.pop(get_current_user, None)
         Base.metadata.drop_all(self.engine)
@@ -86,15 +93,31 @@ class Phase8HospitalResponseTests(unittest.TestCase):
         token, _ = create_access_token(user)
         return {"authorization": f"Bearer {token}"}
 
-    def create_hospital(self, name: str) -> Hospital:
+    def create_hospital(
+        self,
+        name: str,
+        *,
+        latitude: float | None = None,
+        longitude: float | None = None,
+    ) -> Hospital:
         with self.session_factory() as db:
-            hospital = Hospital(name=name, status="active")
+            hospital = Hospital(
+                name=name,
+                status="active",
+                latitude=latitude,
+                longitude=longitude,
+            )
             db.add(hospital)
             db.commit()
             db.refresh(hospital)
             return hospital
 
-    def create_incident(self, reporter: User | None = None) -> Incident:
+    def create_incident(
+        self,
+        reporter: User | None = None,
+        *,
+        notes: str | None = None,
+    ) -> Incident:
         with self.session_factory() as db:
             incident = Incident(
                 reported_by_user_id=reporter.id if reporter else None,
@@ -106,6 +129,7 @@ class Phase8HospitalResponseTests(unittest.TestCase):
                 location_description="Test location",
                 latitude=12.9716,
                 longitude=77.5946,
+                notes=notes,
                 reported_at=self.now,
             )
             db.add(incident)
@@ -172,6 +196,258 @@ class Phase8HospitalResponseTests(unittest.TestCase):
             },
         )
         self.assertEqual(forbidden.status_code, 403)
+
+    def hospital_application_payload(self, **overrides) -> dict:
+        payload = {
+            "hospital_name": "Northside Hospital",
+            "registration_license_id": "LIC-2026-001",
+            "address": "10 Main Road",
+            "city": "Bengaluru",
+            "state": "Karnataka",
+            "postal_code": "560001",
+            "phone": "+14155552670",
+            "emergency_department_phone": "+14155552671",
+            "administrator_name": "Hospital Administrator",
+            "email": "hospital-application@example.com",
+            "password": "StrongPass1!",
+            "latitude": 12.9716,
+            "longitude": 77.5946,
+            "facilities": ["Emergency department", "Imaging"],
+            "reported_ambulance_count": 2,
+            "emergency_department_status": "ready",
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_hospital_application_requires_admin_review_before_login(self) -> None:
+        submitted = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=self.hospital_application_payload(),
+        )
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        application_id = submitted.json()["application_id"]
+        self.assertEqual(submitted.json()["status"], "pending_verification")
+
+        rejected_login = self.client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "hospital-application@example.com",
+                "password": "StrongPass1!",
+            },
+        )
+        self.assertEqual(rejected_login.status_code, 401)
+
+        operator = self.create_user("operator")
+        forbidden = self.client.get(
+            "/api/v1/hospitals/applications",
+            headers=self.token_headers(operator),
+        )
+        self.assertEqual(forbidden.status_code, 403)
+
+        admin = self.create_user("admin")
+        applications = self.client.get(
+            "/api/v1/hospitals/applications",
+            headers=self.token_headers(admin),
+        )
+        self.assertEqual(applications.status_code, 200, applications.text)
+        self.assertEqual(len(applications.json()), 1)
+        self.assertEqual(applications.json()[0]["id"], application_id)
+        self.assertEqual(
+            applications.json()[0]["hospital_name"],
+            "Northside Hospital",
+        )
+        self.assertEqual(
+            applications.json()[0]["administrator_name"],
+            "Hospital Administrator",
+        )
+        self.assertEqual(
+            applications.json()[0]["emergency_department_phone"],
+            "+14155552671",
+        )
+        self.assertNotIn("password_hash", applications.json()[0])
+
+        dispatcher = self.create_user("dispatcher")
+        dispatcher_headers = self.token_headers(dispatcher)
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/hospitals/applications",
+                headers=dispatcher_headers,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/hospitals/applications/{application_id}/approve",
+                headers=dispatcher_headers,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/hospitals/applications/{application_id}/reject",
+                headers=dispatcher_headers,
+                json={"review_note": "License could not be verified."},
+            ).status_code,
+            403,
+        )
+
+        approved = self.client.post(
+            f"/api/v1/hospitals/applications/{application_id}/approve",
+            headers=self.token_headers(admin),
+        )
+        self.assertEqual(approved.status_code, 201, approved.text)
+        self.assertEqual(approved.json()["role"], "hospital")
+        self.assertIsNotNone(approved.json()["hospital_id"])
+        self.assertTrue(approved.json()["is_active"])
+
+        login = self.client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "hospital-application@example.com",
+                "password": "StrongPass1!",
+            },
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = {"authorization": f"Bearer {login.json()['access_token']}"}
+        profile = self.client.get("/api/v1/hospitals/me", headers=headers)
+        self.assertEqual(profile.status_code, 200, profile.text)
+        self.assertEqual(profile.json()["registration_license_id"], "LIC-2026-001")
+        self.assertEqual(profile.json()["name"], "Northside Hospital")
+        self.assertFalse(profile.json()["is_verified"])
+        self.assertEqual(
+            profile.json()["emergency_department_phone"],
+            "+14155552671",
+        )
+
+        with self.session_factory() as db:
+            application = db.get(HospitalApplication, application_id)
+            self.assertEqual(application.status, "approved")
+            self.assertIsNone(application.password_hash)
+            self.assertEqual(application.reviewed_by_user_id, admin.id)
+            hospital = db.get(Hospital, approved.json()["hospital_id"])
+            self.assertIsNotNone(hospital)
+            self.assertEqual(hospital.status, "active")
+            self.assertFalse(hospital.is_verified)
+            hospital_user = db.scalar(
+                select(User).where(User.email == "hospital-application@example.com")
+            )
+            self.assertIsNotNone(hospital_user)
+            self.assertEqual(hospital_user.role, "hospital")
+            self.assertEqual(hospital_user.hospital_id, hospital.id)
+
+    def test_hospital_application_accepts_missing_optional_gps(self) -> None:
+        payload = self.hospital_application_payload(
+            latitude=None,
+            longitude=None,
+            facilities=[],
+            reported_ambulance_count=0,
+            emergency_department_status=None,
+        )
+
+        response = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=payload,
+        )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        with self.session_factory() as db:
+            application = db.get(
+                HospitalApplication, response.json()["application_id"]
+            )
+            self.assertIsNotNone(application)
+            self.assertIsNone(application.latitude)
+            self.assertIsNone(application.longitude)
+            self.assertEqual(application.facilities, [])
+            self.assertEqual(application.reported_ambulance_count, 0)
+            self.assertIsNone(application.emergency_department_status)
+
+    def test_hospital_application_rejects_out_of_range_ambulance_count(self) -> None:
+        response = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=self.hospital_application_payload(reported_ambulance_count=10001),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+    def test_rejected_application_cannot_be_approved_and_hash_is_cleared(self) -> None:
+        submitted = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=self.hospital_application_payload(),
+        )
+        application_id = submitted.json()["application_id"]
+        admin = self.create_user("admin")
+        rejected = self.client.post(
+            f"/api/v1/hospitals/applications/{application_id}/reject",
+            headers=self.token_headers(admin),
+            json={"review_note": "License details could not be verified."},
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        self.assertEqual(rejected.json()["status"], "rejected")
+        self.assertNotIn("password_hash", rejected.json())
+
+        approved = self.client.post(
+            f"/api/v1/hospitals/applications/{application_id}/approve",
+            headers=self.token_headers(admin),
+        )
+        self.assertEqual(approved.status_code, 409)
+        login = self.client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "hospital-application@example.com",
+                "password": "StrongPass1!",
+            },
+        )
+        self.assertEqual(login.status_code, 401)
+        with self.session_factory() as db:
+            self.assertIsNone(
+                db.scalar(
+                    select(User).where(User.email == "hospital-application@example.com")
+                )
+            )
+            self.assertEqual(
+                db.scalar(
+                    select(Hospital.id).where(
+                        Hospital.name == "Northside Hospital"
+                    )
+                ),
+                None,
+            )
+
+    def test_hospital_application_validates_coordinates_and_phone_numbers(self) -> None:
+        invalid_coordinates = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=self.hospital_application_payload(longitude=None),
+        )
+        self.assertEqual(invalid_coordinates.status_code, 422)
+
+        invalid_phone = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=self.hospital_application_payload(
+                email="different@example.com",
+                phone="555-123",
+            ),
+        )
+        self.assertEqual(invalid_phone.status_code, 422)
+
+    def test_hospital_application_email_is_unique_and_public_cannot_review(self) -> None:
+        submitted = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=self.hospital_application_payload(),
+        )
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        duplicate = self.client.post(
+            "/api/v1/hospitals/applications",
+            json=self.hospital_application_payload(),
+        )
+        self.assertEqual(duplicate.status_code, 409)
+
+        application_id = submitted.json()["application_id"]
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/hospitals/applications/{application_id}/approve"
+            ).status_code,
+            401,
+        )
 
     def test_request_delivery_response_is_idempotent_and_hospital_scoped(self) -> None:
         hospital_a = self.create_hospital("Hospital A")
@@ -277,6 +553,138 @@ class Phase8HospitalResponseTests(unittest.TestCase):
             403,
         )
 
+    def test_demo_tracking_is_gated_and_hospital_scoped_end_to_end(self) -> None:
+        os.environ["DEMO_MODE_ENABLED"] = "true"
+        get_settings.cache_clear()
+        hospital = self.create_hospital(
+            "DEMO ONLY - Test Hospital",
+            latitude=12.98,
+            longitude=77.60,
+        )
+        hospital_user = self.create_user("hospital", hospital_id=hospital.id)
+        dispatcher = self.create_user("dispatcher")
+        incident = self.create_incident(notes="[DEMO ONLY] deterministic tracking test")
+        hospital_headers = self.token_headers(hospital_user)
+
+        created_ambulance = self.client.post(
+            "/api/v1/hospitals/me/demo-ambulances",
+            headers=hospital_headers,
+            json={
+                "vehicle_number": "DEMO-TEST-01",
+                "latitude": 12.98,
+                "longitude": 77.60,
+            },
+        )
+        self.assertEqual(created_ambulance.status_code, 201, created_ambulance.text)
+        self.assertTrue(created_ambulance.json()["demo_tracking"])
+
+        created_request = self.client.post(
+            f"/api/v1/incidents/{incident.id}/hospital-requests",
+            headers=self.token_headers(dispatcher),
+            json={"hospital_id": hospital.id},
+        )
+        self.assertEqual(created_request.status_code, 201, created_request.text)
+        request_id = created_request.json()["id"]
+        self.assertTrue(created_request.json()["request_notes"].startswith("[DEMO ONLY]"))
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/hospitals/me/requests/{request_id}/acknowledge",
+                headers=hospital_headers,
+            ).status_code,
+            200,
+        )
+        accepted = self.client.post(
+            f"/api/v1/hospitals/me/requests/{request_id}/response",
+            headers=hospital_headers,
+            json={"decision": "accepted"},
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+        other_hospital = self.create_hospital("Other Hospital")
+        unauthorized_user = self.create_user(
+            "hospital", hospital_id=other_hospital.id
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/hospitals/me/requests/{request_id}/demo-tracking/step",
+                headers=self.token_headers(unauthorized_user),
+            ).status_code,
+            404,
+        )
+
+        assignment = self.client.post(
+            f"/api/v1/hospitals/me/requests/{request_id}/ambulance",
+            headers=hospital_headers,
+            json={"ambulance_id": created_ambulance.json()["id"]},
+        )
+        self.assertEqual(assignment.status_code, 200, assignment.text)
+        self.assertTrue(assignment.json()["demo_tracking"])
+        self.assertEqual(assignment.json()["assignment_status"], "assigned")
+
+        step = None
+        for _ in range(10):
+            step = self.client.post(
+                f"/api/v1/hospitals/me/requests/{request_id}/demo-tracking/step",
+                headers=hospital_headers,
+            )
+            self.assertEqual(step.status_code, 200, step.text)
+            if step.json()["assignment_status"] == "arrived":
+                break
+        self.assertIsNotNone(step)
+        self.assertEqual(step.json()["assignment_status"], "arrived")
+        self.assertTrue(step.json()["demo_tracking"])
+        self.assertEqual(step.json()["distance_to_incident_km"], 0)
+
+        final_latitude = step.json()["assigned_ambulance_latitude"]
+        final_longitude = step.json()["assigned_ambulance_longitude"]
+        repeated = self.client.post(
+            f"/api/v1/hospitals/me/requests/{request_id}/demo-tracking/step",
+            headers=hospital_headers,
+        )
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        self.assertEqual(repeated.json()["assignment_status"], "arrived")
+        self.assertEqual(repeated.json()["assigned_ambulance_latitude"], final_latitude)
+        self.assertEqual(repeated.json()["assigned_ambulance_longitude"], final_longitude)
+
+        with self.session_factory() as db:
+            persisted_assignment = db.scalar(
+                select(RescueAssignment).where(
+                    RescueAssignment.incident_id == incident.id,
+                    RescueAssignment.hospital_id == hospital.id,
+                )
+            )
+            persisted_ambulance = db.get(Ambulance, created_ambulance.json()["id"])
+            self.assertEqual(persisted_assignment.status, "arrived")
+            self.assertEqual(persisted_ambulance.status, "assigned")
+            self.assertEqual(float(persisted_ambulance.latitude), final_latitude)
+            self.assertEqual(float(persisted_ambulance.longitude), final_longitude)
+
+    def test_demo_tracking_cannot_be_enabled_by_hospital_user(self) -> None:
+        os.environ["DEMO_MODE_ENABLED"] = "false"
+        get_settings.cache_clear()
+        hospital = self.create_hospital("DEMO ONLY - Disabled Test Hospital")
+        hospital_user = self.create_user("hospital", hospital_id=hospital.id)
+
+        response = self.client.post(
+            "/api/v1/hospitals/me/demo-ambulances",
+            headers=self.token_headers(hospital_user),
+            json={
+                "vehicle_number": "DEMO-TEST-02",
+                "latitude": 12.98,
+                "longitude": 77.60,
+            },
+        )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        with self.session_factory() as db:
+            self.assertIsNone(
+                db.scalar(
+                    select(Ambulance.id).where(
+                        Ambulance.vehicle_number == "DEMO-TEST-02"
+                    )
+                )
+            )
+
     def test_hospital_selection_requires_acceptance_and_prevents_reassignment(self) -> None:
         hospital_a = self.create_hospital("Hospital A")
         hospital_b = self.create_hospital("Hospital B")
@@ -320,7 +728,6 @@ class Phase8HospitalResponseTests(unittest.TestCase):
             ).status_code,
             409,
         )
-
         for request, user in (
             (request_a, hospital_user_a),
             (request_b, hospital_user_b),
@@ -357,6 +764,69 @@ class Phase8HospitalResponseTests(unittest.TestCase):
             },
         )
         self.assertEqual(conflicting.status_code, 409)
+
+    def test_hospital_cannot_assign_ambulance_with_stale_location(self) -> None:
+        hospital = self.create_hospital("Freshness Test Hospital")
+        hospital_user = self.create_user("hospital", hospital_id=hospital.id)
+        dispatcher = self.create_user("dispatcher")
+        incident = self.create_incident()
+        with self.session_factory() as db:
+            ambulance = Ambulance(
+                vehicle_number="AMB-STALE-01",
+                hospital_id=hospital.id,
+                status="available",
+                latitude=12.9716,
+                longitude=77.5946,
+                location_updated_at=datetime.now(UTC) - timedelta(hours=1),
+            )
+            db.add(ambulance)
+            db.commit()
+            db.refresh(ambulance)
+            ambulance_id = ambulance.id
+
+        request = self.client.post(
+            f"/api/v1/incidents/{incident.id}/hospital-requests",
+            headers=self.token_headers(dispatcher),
+            json={"hospital_id": hospital.id},
+        )
+        self.assertEqual(request.status_code, 201, request.text)
+        request_id = request.json()["id"]
+        hospital_headers = self.token_headers(hospital_user)
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/hospitals/me/requests/{request_id}/acknowledge",
+                headers=hospital_headers,
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/hospitals/me/requests/{request_id}/response",
+                headers=hospital_headers,
+                json={"decision": "accepted"},
+            ).status_code,
+            200,
+        )
+        overview = self.client.get(
+            "/api/v1/hospitals/me/requests",
+            headers=hospital_headers,
+        )
+        self.assertEqual(overview.status_code, 200, overview.text)
+        self.assertEqual(overview.json()["available_ambulances"], [])
+        assignment = self.client.post(
+            f"/api/v1/hospitals/me/requests/{request_id}/ambulance",
+            headers=hospital_headers,
+            json={"ambulance_id": ambulance_id},
+        )
+        self.assertEqual(assignment.status_code, 409, assignment.text)
+        with self.session_factory() as db:
+            self.assertIsNone(
+                db.scalar(
+                    select(RescueAssignment).where(
+                        RescueAssignment.incident_id == incident.id
+                    )
+                )
+            )
 
     def test_closing_incident_cancels_open_hospital_requests(self) -> None:
         hospital = self.create_hospital("Hospital")

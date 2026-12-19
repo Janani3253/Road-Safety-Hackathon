@@ -68,7 +68,7 @@ def create_incident(
         verification_status="pending",
         reported_at=now,
         verification_expires_at=now
-        + timedelta(minutes=get_settings().incident_verification_timeout_minutes),
+        + timedelta(seconds=get_settings().incident_verification_timeout_seconds),
     )
     db.add(incident)
     try:
@@ -176,31 +176,60 @@ def _verification_deadline(incident: Incident) -> datetime:
         deadline = incident.verification_expires_at
     else:
         deadline = incident.reported_at + timedelta(
-            minutes=get_settings().incident_verification_timeout_minutes
+            seconds=get_settings().incident_verification_timeout_seconds
         )
     if deadline.tzinfo is None:
         return deadline.replace(tzinfo=UTC)
     return deadline.astimezone(UTC)
 
 
+def _confirm_pending_incident(
+    db: Session,
+    incident: Incident,
+    *,
+    now: datetime,
+    automatic: bool,
+) -> Incident:
+    incident.verification_status = "confirmed"
+    incident.verified_at = now
+    incident.status = "verified"
+    if automatic:
+        incident.auto_escalated_at = now
+        from app.models.coordination_event import CoordinationEvent
+
+        db.add(
+            CoordinationEvent(
+                incident_id=incident.id,
+                event_type="incident_auto_escalated",
+                status="confirmed",
+                actor_user_id=None,
+                details={"trigger": "no_user_response", "timeout_seconds": 60},
+            )
+        )
+    from app.workers.incident_escalation import queue_confirmation_followups
+
+    queue_confirmation_followups(db, incident)
+    commit_session(db)
+    db.refresh(incident)
+    return incident
+
+
 def confirm_incident(db: Session, incident_id: int) -> Incident:
     incident = _get_incident(db, incident_id, for_update=True)
+    if incident.verification_status == "confirmed":
+        return incident
     if incident.verification_status != "pending" or incident.status not in {
         "reported",
         "verification_pending",
     }:
         raise IncidentConflict("Only incidents awaiting verification can be confirmed")
     now = datetime.now(UTC)
-    if now >= _verification_deadline(incident):
-        raise IncidentConflict(
-            "The verification window has expired; expire the incident instead"
-        )
-    incident.verification_status = "confirmed"
-    incident.verified_at = now
-    incident.status = "verified"
-    commit_session(db)
-    db.refresh(incident)
-    return incident
+    return _confirm_pending_incident(
+        db,
+        incident,
+        now=now,
+        automatic=now >= _verification_deadline(incident),
+    )
 
 
 def cancel_incident(db: Session, incident_id: int) -> Incident:
@@ -212,9 +241,14 @@ def cancel_incident(db: Session, incident_id: int) -> Incident:
         raise IncidentConflict(
             "Only incidents awaiting verification can be cancelled as a false alarm"
         )
+    now = datetime.now(UTC)
+    if now >= _verification_deadline(incident):
+        return _confirm_pending_incident(
+            db, incident, now=now, automatic=True
+        )
     incident.verification_status = "cancelled"
     incident.status = "cancelled"
-    incident.cancelled_at = datetime.now(UTC)
+    incident.cancelled_at = now
     commit_session(db)
     db.refresh(incident)
     return incident
@@ -222,7 +256,7 @@ def cancel_incident(db: Session, incident_id: int) -> Incident:
 
 def expire_incident_verification(db: Session, incident_id: int) -> Incident:
     incident = _get_incident(db, incident_id, for_update=True)
-    if incident.verification_status == "expired":
+    if incident.verification_status == "confirmed":
         return incident
     if incident.verification_status != "pending" or incident.status not in {
         "reported",
@@ -231,11 +265,7 @@ def expire_incident_verification(db: Session, incident_id: int) -> Incident:
         raise IncidentConflict("Only pending incident verification can expire")
     now = datetime.now(UTC)
     if now < _verification_deadline(incident):
-        raise IncidentConflict("The configured verification timeout has not elapsed")
-    incident.verification_status = "expired"
-    incident.status = "cancelled"
-    incident.verification_expired_at = now
-    incident.cancelled_at = now
-    commit_session(db)
-    db.refresh(incident)
-    return incident
+        raise IncidentConflict("The server verification deadline has not elapsed")
+    return _confirm_pending_incident(
+        db, incident, now=now, automatic=True
+    )

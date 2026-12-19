@@ -19,16 +19,29 @@ class EmergencyWorkflow extends ChangeNotifier {
     required LocationService locationService,
     required DetectionHistoryStore historyStore,
     required IncidentOutboxStore outboxStore,
+    this.existingReceipt,
+    this.cancelPendingDetection,
+    this.backgroundSubmissionPending = false,
   })  : _api = api,
         _locationService = locationService,
         _historyStore = historyStore,
-        _outboxStore = outboxStore;
+        _outboxStore = outboxStore {
+    if (existingReceipt != null) {
+      incidentId = existingReceipt!.id;
+      verificationExpiresAt = existingReceipt!.verificationExpiresAt;
+      backendStatus = existingReceipt!.status;
+      verificationStatus = existingReceipt!.verificationStatus;
+    }
+  }
 
   final DetectionEvent event;
   final IncidentApi _api;
   final LocationService _locationService;
   final DetectionHistoryStore _historyStore;
   final IncidentOutboxStore _outboxStore;
+  final IncidentReceipt? existingReceipt;
+  final Future<void> Function()? cancelPendingDetection;
+  final bool backgroundSubmissionPending;
 
   LocationFix? location;
   int? incidentId;
@@ -36,23 +49,32 @@ class EmergencyWorkflow extends ChangeNotifier {
   DateTime? lastSyncedAt;
   String? backendStatus;
   String? verificationStatus;
+  DateTime? autoEscalatedAt;
   List<HospitalRequestStatus> hospitalRequests = const [];
   int? selectedHospitalId;
   int? ambulanceId;
   String? ambulanceStatus;
+  double? incidentLatitude;
+  double? incidentLongitude;
+  List<SmsDeliveryStatus> smsDeliveries = const [];
+  String? smsDeliveryError;
   String? coordinationSyncError;
   String? submissionError;
   String? actionError;
   String? syncError;
   DetectionRecordStatus status = DetectionRecordStatus.detected;
   bool isSubmitting = false;
+  bool isConfirming = false;
   bool isSyncing = false;
   bool requiresSignIn = false;
   bool _createRequestAttempted = false;
+  bool _helpRequestInProgress = false;
   bool _disposed = false;
   Timer? _verificationExpiryTimer;
   Timer? _statusSyncTimer;
   Future<void>? _preparation;
+  Future<void>? _statusRefreshFuture;
+  int _statusRevision = 0;
 
   bool get canReconcileCancellation =>
       status == DetectionRecordStatus.cancelled &&
@@ -67,6 +89,14 @@ class EmergencyWorkflow extends ChangeNotifier {
 
   Future<void> _startAndPrepare() async {
     await _saveStatus(DetectionRecordStatus.detected);
+    final receipt = existingReceipt;
+    if (receipt != null) {
+      await _saveStatus(_localStatusFor(receipt.verificationStatus));
+      _startStatusPolling();
+      _scheduleVerificationExpiry();
+      await refreshServerStatus();
+      return;
+    }
     await _createPendingReport();
   }
 
@@ -84,6 +114,7 @@ class EmergencyWorkflow extends ChangeNotifier {
         pending = PendingIncidentReport(
           event: event,
           reporterScopeId: reporterScopeId,
+          requestAttempted: backgroundSubmissionPending,
         );
         await _outboxStore.save(pending);
       }
@@ -188,8 +219,13 @@ class EmergencyWorkflow extends ChangeNotifier {
         verificationStatus == 'cancelled') {
       return;
     }
+    final preparation = _preparation;
+    if (incidentId == null && preparation != null) {
+      await preparation;
+    }
     actionError = null;
     if (incidentId == null) {
+      await cancelPendingDetection?.call();
       final reporterScopeId = _requireReporterScopeId();
       final pending = await _outboxStore.read(
         event.id,
@@ -207,6 +243,11 @@ class EmergencyWorkflow extends ChangeNotifier {
         await _outboxStore.save(pending.copyWith(cancelRequested: true));
       }
       await _saveStatus(DetectionRecordStatus.cancelled);
+      if (pending?.requestAttempted == true) {
+        _preparation = _createPendingReport();
+        await _preparation;
+        if (verificationStatus == 'cancelled') return;
+      }
       actionError =
           'Cancelled on this device. The server result is not confirmed; '
           'sync the cancellation when your connection is available.';
@@ -252,6 +293,7 @@ class EmergencyWorkflow extends ChangeNotifier {
   }
 
   Future<void> requestHelp() async {
+    if (_helpRequestInProgress) return;
     if (status == DetectionRecordStatus.cancelled) {
       throw StateError('This alert was cancelled.');
     }
@@ -263,16 +305,24 @@ class EmergencyWorkflow extends ChangeNotifier {
         verificationStatus == 'confirmed') {
       return;
     }
-    if (incidentId == null) await retrySubmission();
-    if (incidentId == null) {
-      throw StateError(
-          submissionError ?? 'The pending report could not be submitted.');
-    }
-
-    isSubmitting = true;
+    _helpRequestInProgress = true;
+    isConfirming = true;
     actionError = null;
+    _statusRevision++;
     notifyListeners();
     try {
+      if (incidentId == null) await retrySubmission();
+      if (incidentId == null) {
+        throw StateError(
+            submissionError ?? 'The pending report could not be submitted.');
+      }
+
+      if (status == DetectionRecordStatus.confirmed ||
+          verificationStatus == 'confirmed') {
+        await _refreshAfterConfirmation();
+        return;
+      }
+
       final snapshot = await _api.confirmIncident(incidentId!);
       _applySnapshot(snapshot);
       if (snapshot.verificationStatus != 'confirmed') {
@@ -280,14 +330,23 @@ class EmergencyWorkflow extends ChangeNotifier {
       }
       await _saveStatus(DetectionRecordStatus.confirmed);
       _verificationExpiryTimer?.cancel();
+      await _refreshAfterConfirmation();
     } on Exception catch (error) {
-      actionError =
-          'The report remains unconfirmed. The server did not confirm the '
-          'request. ${_friendlyError(error, 'confirm')}';
+      actionError = _friendlyError(error, 'confirm');
+      await _refreshAfterConfirmation();
+      if (verificationStatus == 'confirmed') {
+        actionError = null;
+      } else {
+        if (syncError != null) {
+          actionError = '$actionError Status refresh also failed: $syncError';
+        }
+        notifyListeners();
+        rethrow;
+      }
       notifyListeners();
-      rethrow;
     } finally {
-      isSubmitting = false;
+      isConfirming = false;
+      _helpRequestInProgress = false;
       notifyListeners();
     }
   }
@@ -311,23 +370,47 @@ class EmergencyWorkflow extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshServerStatus() async {
+  Future<void> refreshServerStatus() {
     final id = incidentId;
-    if (_disposed || id == null || isSyncing) return;
+    if (_disposed || id == null) return Future<void>.value();
+    final inFlight = _statusRefreshFuture;
+    if (inFlight != null) return inFlight;
+
+    final revision = _statusRevision;
+    late final Future<void> refresh;
+    refresh = _performServerStatusRefresh(id, revision).whenComplete(() {
+      if (identical(_statusRefreshFuture, refresh)) {
+        _statusRefreshFuture = null;
+      }
+    });
+    _statusRefreshFuture = refresh;
+    return refresh;
+  }
+
+  Future<void> _performServerStatusRefresh(int id, int revision) async {
     isSyncing = true;
     notifyListeners();
     try {
       final snapshot = await _api.getIncidentStatus(id);
+      if (_disposed || revision != _statusRevision) return;
       _applySnapshot(snapshot);
       syncError = null;
       lastSyncedAt = DateTime.now();
       await _saveStatus(_localStatusFor(snapshot.verificationStatus));
     } on Exception catch (error) {
-      syncError = _friendlyError(error, 'status');
+      if (!_disposed && revision == _statusRevision) {
+        syncError = _friendlyError(error, 'status');
+      }
     } finally {
       isSyncing = false;
       notifyListeners();
     }
+  }
+
+  Future<void> _refreshAfterConfirmation() async {
+    final previousRefresh = _statusRefreshFuture;
+    if (previousRefresh != null) await previousRefresh;
+    await refreshServerStatus();
   }
 
   void resumeStatusPolling() {
@@ -360,20 +443,16 @@ class EmergencyWorkflow extends ChangeNotifier {
       return;
     }
     _verificationExpiryTimer?.cancel();
-    try {
-      final snapshot = await _api.expireIncident(incidentId!);
-      _applySnapshot(snapshot);
-      if (snapshot.verificationStatus == 'expired') {
-        await _saveStatus(DetectionRecordStatus.expired);
-      } else {
-        actionError = 'The backend did not confirm that verification expired.';
-        notifyListeners();
-      }
-    } on Exception catch (error) {
+    await refreshServerStatus();
+    if (verificationStatus == 'pending' && !_disposed) {
       actionError =
-          'The verification deadline passed, but the backend did not confirm '
-          'expiration. ${_friendlyError(error, 'expire')}';
+          'Waiting for the server to confirm the response deadline. This device '
+          'will not cancel or confirm the incident by itself.';
       notifyListeners();
+      _verificationExpiryTimer = Timer(
+        const Duration(seconds: 3),
+        () => unawaited(checkVerificationExpiry()),
+      );
     }
   }
 
@@ -402,10 +481,15 @@ class EmergencyWorkflow extends ChangeNotifier {
     incidentId = snapshot.id;
     backendStatus = snapshot.status;
     verificationStatus = snapshot.verificationStatus;
+    autoEscalatedAt = snapshot.autoEscalatedAt;
     hospitalRequests = snapshot.hospitalRequests;
     selectedHospitalId = snapshot.selectedHospitalId;
     ambulanceId = snapshot.ambulanceId;
     ambulanceStatus = snapshot.ambulanceStatus;
+    incidentLatitude = snapshot.incidentLatitude;
+    incidentLongitude = snapshot.incidentLongitude;
+    smsDeliveries = snapshot.smsDeliveries;
+    smsDeliveryError = snapshot.smsDeliveryError;
     coordinationSyncError = snapshot.coordinationError;
     lastSyncedAt = DateTime.now();
   }
@@ -441,13 +525,21 @@ class EmergencyWorkflow extends ChangeNotifier {
       return 'Your account is not permitted to $operation this incident. '
           'The saved report has not been changed.';
     }
-    if (error is ApiException && error.statusCode >= 500) {
-      return 'The server is temporarily unavailable. Your incident details '
-          'are saved securely; try again when the connection is available.';
+    if (error is ApiException) {
+      final detail = error.detail;
+      final detailText = detail == null ? '' : ' Server detail: $detail';
+      if (error.statusCode >= 500) {
+        return 'The server could not complete $operation '
+            '(HTTP ${error.statusCode}). Check the incident status before '
+            'retrying.$detailText';
+      }
+      return 'The server rejected $operation (HTTP ${error.statusCode}). '
+          'Check the incident status before retrying.$detailText';
     }
     if (error is TimeoutException) {
       return 'The request timed out. Your incident details are saved securely; '
-          'check your connection and retry.';
+          'the server may still have processed it. Check the incident status '
+          'before retrying.';
     }
     return 'Could not $operation the incident right now. Your local details '
         'are preserved. ${error.toString()}';
@@ -465,6 +557,7 @@ class EmergencyWorkflow extends ChangeNotifier {
         incidentId: incidentId,
         backendStatus: backendStatus,
         verificationStatus: verificationStatus,
+        autoEscalatedAt: autoEscalatedAt,
         lastSyncedAt: lastSyncedAt,
       ),
     );

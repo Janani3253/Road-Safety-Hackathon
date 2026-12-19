@@ -111,6 +111,37 @@ class IncidentManagementTests(unittest.TestCase):
         self.assertEqual(updated.json()["location_description"], "Updated location")
         self.assertEqual(updated.json()["severity"], "critical")
 
+    def test_incident_coordinates_are_numeric_in_create_get_and_confirm_responses(
+        self,
+    ) -> None:
+        created = self.create_incident(
+            latitude=12.41455,
+            longitude=78.27971,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        incident_id = created.json()["id"]
+
+        responses = [
+            (created, 201),
+            (self.client.get(f"/api/v1/incidents/{incident_id}"), 200),
+            (self.client.post(f"/api/v1/incidents/{incident_id}/confirm"), 200),
+        ]
+        for response, expected_status in responses:
+            self.assertEqual(response.status_code, expected_status, response.text)
+            payload = response.json()
+            self.assertIsInstance(payload["latitude"], float)
+            self.assertIsInstance(payload["longitude"], float)
+            self.assertAlmostEqual(payload["latitude"], 12.41455)
+            self.assertAlmostEqual(payload["longitude"], 78.27971)
+
+        cleared = self.client.patch(
+            f"/api/v1/incidents/{incident_id}",
+            json={"latitude": None, "longitude": None},
+        )
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertIsNone(cleared.json()["latitude"])
+        self.assertIsNone(cleared.json()["longitude"])
+
     def test_mobile_incident_retry_with_same_request_id_is_idempotent(self) -> None:
         first = self.create_incident(client_request_id="event-172419")
         repeated = self.create_incident(client_request_id="event-172419")
@@ -149,7 +180,7 @@ class IncidentManagementTests(unittest.TestCase):
         self.assertEqual(cancelled.json()["status"], "cancelled")
         self.assertIsNotNone(cancelled.json()["cancelled_at"])
 
-    def test_expiration_requires_timeout_and_does_not_confirm_incident(self) -> None:
+    def test_server_deadline_auto_escalates_instead_of_expiring(self) -> None:
         incident_id = self.create_incident().json()["id"]
         early = self.client.post(f"/api/v1/incidents/{incident_id}/expire")
         self.assertEqual(early.status_code, 409)
@@ -159,12 +190,12 @@ class IncidentManagementTests(unittest.TestCase):
             incident.verification_expires_at = datetime.now(UTC) - timedelta(seconds=1)
             db.commit()
 
-        expired = self.client.post(f"/api/v1/incidents/{incident_id}/expire")
-        self.assertEqual(expired.status_code, 200)
-        self.assertEqual(expired.json()["verification_status"], "expired")
-        self.assertEqual(expired.json()["status"], "cancelled")
-        self.assertIsNotNone(expired.json()["verification_expired_at"])
-        self.assertIsNone(expired.json()["verified_at"])
+        escalated = self.client.post(f"/api/v1/incidents/{incident_id}/expire")
+        self.assertEqual(escalated.status_code, 200)
+        self.assertEqual(escalated.json()["verification_status"], "confirmed")
+        self.assertEqual(escalated.json()["status"], "verified")
+        self.assertIsNotNone(escalated.json()["auto_escalated_at"])
+        self.assertIsNone(escalated.json()["verification_expired_at"])
 
     def test_record_and_retrieve_victim_assessment(self) -> None:
         incident_id = self.create_incident().json()["id"]

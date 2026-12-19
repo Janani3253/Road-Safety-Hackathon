@@ -79,8 +79,8 @@ class IncidentRead(BaseModel):
 
     id: int
     status: IncidentStatus
-    latitude: Decimal | None
-    longitude: Decimal | None
+    latitude: float | None
+    longitude: float | None
     location_description: str | None
     accident_type: str | None
     victim_count: int
@@ -90,6 +90,7 @@ class IncidentRead(BaseModel):
     verification_expires_at: datetime | None
     verified_at: datetime | None
     verification_expired_at: datetime | None
+    auto_escalated_at: datetime | None = None
     cancelled_at: datetime | None
     severity: Severity
     notes: str | None

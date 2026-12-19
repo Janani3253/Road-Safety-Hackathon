@@ -1,3 +1,6 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -13,6 +16,7 @@ from app.routers import (
     maps,
     matching,
     realtime,
+    sms,
     status,
     telephony,
     verification,
@@ -20,12 +24,35 @@ from app.routers import (
 
 settings = get_settings()
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    stop_event = asyncio.Event()
+    worker_task = None
+    if settings.database_url is not None:
+        from app.workers.incident_escalation import run_background_worker
+
+        worker_task = asyncio.create_task(
+            run_background_worker(
+                settings.background_worker_poll_seconds,
+                stop_event,
+            )
+        )
+    try:
+        yield
+    finally:
+        if worker_task is not None:
+            stop_event.set()
+            await worker_task
+
+
 api_app = FastAPI(
     title="RescuePulse AI API",
     description="RescuePulse AI incident management API.",
     version="2.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 register_exception_handlers(api_app)
@@ -41,6 +68,7 @@ api_app.include_router(realtime.router, prefix="/api/v1")
 api_app.include_router(maps.router, prefix="/api/v1")
 api_app.include_router(telephony.router, prefix="/api/v1")
 api_app.include_router(hospitals.router, prefix="/api/v1")
+api_app.include_router(sms.router, prefix="/api/v1")
 
 app = CORSMiddleware(
     app=api_app,

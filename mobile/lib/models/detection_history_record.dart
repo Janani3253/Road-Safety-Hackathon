@@ -20,6 +20,7 @@ class DetectionHistoryRecord {
     this.incidentId,
     this.backendStatus,
     this.verificationStatus,
+    this.autoEscalatedAt,
     this.lastSyncedAt,
   });
 
@@ -31,6 +32,7 @@ class DetectionHistoryRecord {
   final int? incidentId;
   final String? backendStatus;
   final String? verificationStatus;
+  final DateTime? autoEscalatedAt;
   final DateTime? lastSyncedAt;
 
   DetectionHistoryRecord copyWith({
@@ -38,6 +40,7 @@ class DetectionHistoryRecord {
     int? incidentId,
     String? backendStatus,
     String? verificationStatus,
+    DateTime? autoEscalatedAt,
     DateTime? lastSyncedAt,
   }) =>
       DetectionHistoryRecord(
@@ -49,6 +52,7 @@ class DetectionHistoryRecord {
         incidentId: incidentId ?? this.incidentId,
         backendStatus: backendStatus ?? this.backendStatus,
         verificationStatus: verificationStatus ?? this.verificationStatus,
+        autoEscalatedAt: autoEscalatedAt ?? this.autoEscalatedAt,
         lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
       );
 
@@ -61,6 +65,7 @@ class DetectionHistoryRecord {
         'incidentId': incidentId,
         'backendStatus': backendStatus,
         'verificationStatus': verificationStatus,
+        'autoEscalatedAt': autoEscalatedAt?.toUtc().toIso8601String(),
         'lastSyncedAt': lastSyncedAt?.toUtc().toIso8601String(),
       };
 
@@ -77,6 +82,9 @@ class DetectionHistoryRecord {
         incidentId: json['incidentId'] as int?,
         backendStatus: json['backendStatus'] as String?,
         verificationStatus: json['verificationStatus'] as String?,
+        autoEscalatedAt: json['autoEscalatedAt'] is String
+            ? DateTime.tryParse(json['autoEscalatedAt'] as String)
+            : null,
         lastSyncedAt: json['lastSyncedAt'] is String
             ? DateTime.tryParse(json['lastSyncedAt'] as String)
             : null,

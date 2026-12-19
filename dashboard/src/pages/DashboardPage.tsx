@@ -36,12 +36,9 @@ export function DashboardPage() {
   const activeIncidents = incidents.filter(
     (incident) => !["cancelled", "completed"].includes(incident.status),
   );
-  const confirmed = activeIncidents.filter(
-    (incident) => incident.verification_status === "confirmed",
-  );
   const metrics = [
     { label: "Active incidents", value: String(activeIncidents.length), hint: "Live incident lifecycle", icon: "⌁", tone: "red" },
-    { label: "Confirmed incidents", value: String(confirmed.length), hint: "Human-confirmed records", icon: "＋", tone: "blue" },
+    { label: "Auto-escalated", value: String(activeIncidents.filter((incident) => incident.auto_escalated_at !== null).length), hint: "Server deadline reached · no response", icon: "＋", tone: "amber" },
     { label: "Pending verification", value: String(activeIncidents.filter((item) => item.verification_status === "pending").length), hint: "Awaiting user response", icon: "⌂", tone: "amber" },
     { label: "Critical severity", value: String(activeIncidents.filter((item) => item.severity === "critical").length), hint: "Live severity count", icon: "◷", tone: "red" },
   ];
@@ -73,7 +70,11 @@ export function DashboardPage() {
                   <span className={`severity severity--${incident.severity}`}>{incident.severity}</span>
                   <strong>INC-{incident.id}</strong>
                   <span>{incident.location_description ?? "Location not recorded"}</span>
-                  <small>{incident.verification_status}</small>
+                  <small>
+                    {incident.auto_escalated_at
+                      ? "Auto-escalated · no user response"
+                      : incident.verification_status}
+                  </small>
                 </div>
               ))}
             </div>

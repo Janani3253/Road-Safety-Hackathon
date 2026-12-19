@@ -37,6 +37,9 @@ class User(Base):
     phone_number: Mapped[str | None] = mapped_column(String(20))
     emergency_contact_name: Mapped[str | None] = mapped_column(String(150))
     emergency_contact_phone: Mapped[str | None] = mapped_column(String(20))
+    emergency_contact_consent: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(
         String(40), nullable=False, default="operator", server_default=text("'operator'")

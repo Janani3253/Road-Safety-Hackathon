@@ -2,7 +2,12 @@
 
 ## Executive result
 
-**Classification: Ready after listed fixes.**
+**Historical audit snapshot:** This report predates the emergency-operations
+implementation. Its migration head, feature limitations, test results, and
+classification below describe that earlier state, not the current repository.
+For current implementation status, pending migrations, validation, and physical
+device limitations, see
+[docs/emergency-operations-implementation-report.md](emergency-operations-implementation-report.md).
 
 Automated backend, dashboard, and Flutter checks pass. The configured database is at revision `20261219_0009`; migration `20261219_0010` is the repository head and remains pending. Do not run it without explicit approval. A database URL with embedded credentials was found in a tracked file and must be rotated; its historical Git object remains even though the path is staged for removal from the current index.
 

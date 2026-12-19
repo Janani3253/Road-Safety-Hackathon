@@ -25,6 +25,7 @@ export interface Incident {
   verification_expires_at: string | null;
   verified_at: string | null;
   verification_expired_at: string | null;
+  auto_escalated_at: string | null;
   cancelled_at: string | null;
   severity: string;
   notes: string | null;
@@ -129,11 +130,45 @@ export interface CoordinationOverview {
 export interface Hospital {
   id: number;
   name: string;
+  registration_license_id: string | null;
   address: string | null;
+  city: string | null;
+  state: string | null;
+  postal_code: string | null;
+  phone: string | null;
+  emergency_department_phone: string | null;
+  reported_ambulance_count: number | null;
+  is_verified: boolean;
+  latitude: number | null;
+  longitude: number | null;
   facilities: string[] | null;
   emergency_department_status: "ready" | "limited" | "unavailable" | null;
   operational_data_updated_at: string | null;
   status: string;
+}
+
+export interface HospitalApplication {
+  id: number;
+  hospital_name: string;
+  registration_license_id: string | null;
+  address: string;
+  city: string;
+  state: string;
+  postal_code: string;
+  phone: string;
+  emergency_department_phone: string;
+  administrator_name: string;
+  email: string;
+  latitude: number | null;
+  longitude: number | null;
+  facilities: string[] | null;
+  reported_ambulance_count: number;
+  emergency_department_status: "ready" | "limited" | "unavailable" | null;
+  status: "pending_verification" | "approved" | "rejected";
+  reviewed_by_user_id: number | null;
+  reviewed_at: string | null;
+  review_note: string | null;
+  created_at: string;
 }
 
 export interface HospitalAssessmentSummary {
@@ -174,7 +209,25 @@ export interface HospitalRequest {
   responded_at: string | null;
   expires_at: string | null;
   created_at: string;
+  assigned_ambulance: string | null;
+  assignment_status: string | null;
+  assignment_created_at: string | null;
+  ambulance_location_updated_at: string | null;
+  assigned_ambulance_latitude: number | null;
+  assigned_ambulance_longitude: number | null;
+  demo_tracking: boolean;
+  distance_to_incident_km: number | null;
   incident: HospitalRequestIncident;
+}
+
+export interface HospitalAmbulance {
+  id: number;
+  vehicle_number: string;
+  status: string;
+  latitude: number | null;
+  longitude: number | null;
+  demo_tracking: boolean;
+  location_updated_at: string | null;
 }
 
 export interface HospitalOperationsOverview {
@@ -187,5 +240,6 @@ export interface HospitalOperationsOverview {
   cancelled_count: number;
   expired_count: number;
   currently_accepted_count: number;
+  available_ambulances: HospitalAmbulance[];
 }
 

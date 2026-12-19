@@ -1,5 +1,10 @@
 # RescuePulse AI — Final Project Audit
 
+> **Historical snapshot:** This audit predates the latest emergency-operations
+> implementation. Its feature status and test results are not current. See
+> [docs/emergency-operations-implementation-report.md](emergency-operations-implementation-report.md)
+> for the current implementation, migration, and validation status.
+
 **Audit date:** 2026-12-18  
 **Project root:** `D:\AndroidStudioProjects\Road safty`
 

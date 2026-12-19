@@ -187,7 +187,9 @@ export function IncidentsPage() {
             >
               <span className={`severity severity--${item.severity}`}>{item.severity}</span>
               <span><strong>INC-{item.id}</strong><small>{item.location_description ?? "Location not recorded"}</small></span>
-              <span className="incident-state">{item.verification_status}</span>
+              <span className="incident-state">
+                {item.auto_escalated_at ? "auto-escalated" : item.verification_status}
+              </span>
             </button>
           ))}
           {!loading && incidents.length === 0 ? (
@@ -220,6 +222,9 @@ export function IncidentsPage() {
                   <div><dt>Victims</dt><dd>{incident.victim_count}</dd></div>
                   <div><dt>Source</dt><dd>{incident.detection_source}</dd></div>
                   <div><dt>Reported</dt><dd>{new Date(incident.reported_at).toLocaleString()}</dd></div>
+                  {incident.auto_escalated_at ? (
+                    <div><dt>Escalation</dt><dd>Automatically escalated after no response at {new Date(incident.auto_escalated_at).toLocaleString()}</dd></div>
+                  ) : null}
                 </dl>
                 {latestAssessment ? (
                   <>
@@ -299,9 +304,26 @@ export function IncidentsPage() {
                       {" · "}{candidate.reasons.join(" ")}
                     </small>
                     {hospitalRequest ? (
-                      <p className={`request-status request-status--${hospitalRequest.status}`}>
-                        Hospital response: {hospitalRequest.status.replace(/_/g, " ")}
-                      </p>
+                      <>
+                        <p className={`request-status request-status--${hospitalRequest.status}`}>
+                          Hospital response: {hospitalRequest.status.replace(/_/g, " ")}
+                        </p>
+                        {hospitalRequest.demo_tracking ? (
+                          <div className="demo-tracking-details" role="note">
+                            <strong>DEMO GPS SIMULATION — NOT LIVE TRACKING</strong>
+                            <span>
+                              Synthetic ambulance position:{" "}
+                              {hospitalRequest.assigned_ambulance_latitude?.toFixed(5) ?? "—"},{" "}
+                              {hospitalRequest.assigned_ambulance_longitude?.toFixed(5) ?? "—"}
+                            </span>
+                            <span>
+                              {hospitalRequest.distance_to_incident_km == null
+                                ? "Direct-line distance unavailable"
+                                : `${hospitalRequest.distance_to_incident_km.toFixed(2)} km direct-line distance; no road route or live ETA`}
+                            </span>
+                          </div>
+                        ) : null}
+                      </>
                     ) : null}
                     {actorId !== null && !hospitalRequest ? (
                       <button

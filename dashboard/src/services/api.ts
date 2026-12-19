@@ -9,6 +9,8 @@ import type {
   VictimAssessment,
   HospitalCall,
   Hospital,
+  HospitalApplication,
+  HospitalAmbulance,
   HospitalOperationsOverview,
   HospitalRequest,
 } from "../types/api";
@@ -160,6 +162,13 @@ export function fetchHospitals() {
   return requestJson<Hospital[]>("/api/v1/hospitals");
 }
 
+export function setHospitalVerification(hospitalId: number, isVerified: boolean) {
+  return requestJson<Hospital>(`/api/v1/hospitals/${hospitalId}/verification`, {
+    method: "PATCH",
+    body: JSON.stringify({ is_verified: isVerified }),
+  });
+}
+
 export function createHospitalAccount(
   hospitalId: number,
   payload: { full_name: string; email: string; password: string },
@@ -177,6 +186,36 @@ export function createHospitalAccount(
   });
 }
 
+export function fetchHospitalApplications() {
+  return requestJson<HospitalApplication[]>("/api/v1/hospitals/applications");
+}
+
+export function approveHospitalApplication(applicationId: number) {
+  return requestJson<{
+    id: number;
+    full_name: string;
+    email: string;
+    role: "hospital";
+    is_active: boolean;
+    hospital_id: number;
+  }>(`/api/v1/hospitals/applications/${applicationId}/approve`, {
+    method: "POST",
+  });
+}
+
+export function rejectHospitalApplication(
+  applicationId: number,
+  reviewNote: string,
+) {
+  return requestJson<HospitalApplication>(
+    `/api/v1/hospitals/applications/${applicationId}/reject`,
+    {
+      method: "POST",
+      body: JSON.stringify({ review_note: reviewNote }),
+    },
+  );
+}
+
 export function fetchHospitalOperations() {
   return requestJson<HospitalOperationsOverview>("/api/v1/hospitals/me/requests");
 }
@@ -187,6 +226,17 @@ export function updateHospitalOperations(payload: {
 }) {
   return requestJson<Hospital>("/api/v1/hospitals/me/operations", {
     method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createDemoAmbulance(payload: {
+  vehicle_number: string;
+  latitude: number;
+  longitude: number;
+}) {
+  return requestJson<HospitalAmbulance>("/api/v1/hospitals/me/demo-ambulances", {
+    method: "POST",
     body: JSON.stringify(payload),
   });
 }
@@ -209,6 +259,23 @@ export function respondToHospitalRequest(
   return requestJson<HospitalRequest>(
     `/api/v1/hospitals/me/requests/${requestId}/response`,
     { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export function advanceDemoTracking(requestId: number) {
+  return requestJson<HospitalRequest>(
+    `/api/v1/hospitals/me/requests/${requestId}/demo-tracking/step`,
+    { method: "POST" },
+  );
+}
+
+export function assignHospitalAmbulance(requestId: number, ambulanceId: number) {
+  return requestJson<HospitalRequest>(
+    `/api/v1/hospitals/me/requests/${requestId}/ambulance`,
+    {
+      method: "POST",
+      body: JSON.stringify({ ambulance_id: ambulanceId }),
+    },
   );
 }
 

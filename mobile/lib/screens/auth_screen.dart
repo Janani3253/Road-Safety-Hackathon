@@ -9,7 +9,9 @@ import 'home_screen.dart';
 import '../widgets/pulse_mark.dart';
 
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
+  const AuthScreen({this.initialRegistering = false, super.key});
+
+  final bool initialRegistering;
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -25,7 +27,8 @@ class _AuthScreenState extends State<AuthScreen> {
   final _emergencyPhone = TextEditingController();
   final _auth = AuthService();
   bool _loading = false;
-  bool _registering = false;
+  late bool _registering = widget.initialRegistering;
+  bool _emergencyContactConsent = false;
   String? _error;
 
   @override
@@ -55,6 +58,7 @@ class _AuthScreenState extends State<AuthScreen> {
           password: _password.text,
           emergencyContactName: _emergencyName.text.trim(),
           emergencyContactPhone: _emergencyPhone.text.trim(),
+          emergencyContactConsent: _emergencyContactConsent,
         );
       }
       final result = await _auth.login(_email.text.trim(), _password.text);
@@ -210,6 +214,35 @@ class _AuthScreenState extends State<AuthScreen> {
                           prefixIcon: Icon(Icons.call_outlined),
                         ),
                         validator: _phoneValidator,
+                      ),
+                      const SizedBox(height: 8),
+                      Material(
+                        color: Colors.transparent,
+                        child: CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          value: _emergencyContactConsent,
+                          onChanged: (value) => setState(
+                            () => _emergencyContactConsent = value ?? false,
+                          ),
+                          controlAffinity: ListTileControlAffinity.leading,
+                          title: const Text(
+                            'I consent to emergency notifications being sent to '
+                            'this contact when an incident is confirmed.',
+                            style: TextStyle(
+                              color: RescueColors.text,
+                              fontSize: 12,
+                              height: 1.4,
+                            ),
+                          ),
+                          subtitle: const Text(
+                            'Leave unchecked to opt out. This prototype does '
+                            'not currently send SMS messages.',
+                            style: TextStyle(
+                              color: RescueColors.secondaryText,
+                              fontSize: 10,
+                            ),
+                          ),
+                        ),
                       ),
                     ],
                     if (_error != null) ...[

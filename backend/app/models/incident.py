@@ -56,6 +56,12 @@ class Incident(Base):
             name="uq_incidents_reporter_client_request_id",
         ),
         Index("idx_incidents_status_created", "status", "created_at"),
+        Index(
+            "idx_incidents_verification_deadline",
+            "status",
+            "verification_status",
+            "verification_expires_at",
+        ),
         Index("idx_incidents_severity_created", "severity", "created_at"),
         Index("idx_incidents_verification_status", "verification_status"),
         Index("idx_incidents_reported_by_user_id", "reported_by_user_id"),
@@ -105,6 +111,9 @@ class Incident(Base):
     )
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     verification_expired_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    auto_escalated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

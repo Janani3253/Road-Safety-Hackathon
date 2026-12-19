@@ -1,14 +1,17 @@
 import unittest
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import jwt
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import BigInteger, create_engine, select
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
+import app.main as main_module
 from app.core.auth import get_current_user, hash_password
 from app.core.config import get_settings
 from app.database.session import Base, get_db
@@ -16,10 +19,20 @@ from app.main import api_app, app
 from app.models.user import User
 
 
+@compiles(BigInteger, "sqlite")
+def compile_bigint_for_sqlite(type_, compiler, **kwargs):
+    return "INTEGER"
+
+
 class Phase6AuthTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.previous_bootstrap_key = os.environ.get("ADMIN_BOOTSTRAP_KEY")
+        self.bootstrap_key = "phase6-test-bootstrap-key-not-for-production-32"
+        os.environ["ADMIN_BOOTSTRAP_KEY"] = self.bootstrap_key
         os.environ["JWT_SECRET"] = "phase6-test-secret-not-for-production"
         get_settings.cache_clear()
+        self.previous_worker_database_url = main_module.settings.database_url
+        main_module.settings.database_url = None
         self.engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
@@ -36,10 +49,38 @@ class Phase6AuthTests(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self) -> None:
+        self.client.close()
         api_app.dependency_overrides.pop(get_db, None)
         api_app.dependency_overrides.pop(get_current_user, None)
         Base.metadata.drop_all(self.engine)
         self.engine.dispose()
+        main_module.settings.database_url = self.previous_worker_database_url
+        if self.previous_bootstrap_key is None:
+            os.environ.pop("ADMIN_BOOTSTRAP_KEY", None)
+        else:
+            os.environ["ADMIN_BOOTSTRAP_KEY"] = self.previous_bootstrap_key
+        get_settings.cache_clear()
+
+    def bootstrap_admin(
+        self,
+        *,
+        key: str | None = None,
+        email: str = "first-admin@example.com",
+        password: str = "StrongAdminPass1!",
+    ):
+        return self.client.post(
+            "/api/v1/auth/bootstrap-admin",
+            headers={
+                "X-Admin-Bootstrap-Key": (
+                    self.bootstrap_key if key is None else key
+                )
+            },
+            json={
+                "full_name": "First Administrator",
+                "email": email,
+                "password": password,
+            },
+        )
 
     def create_user(self, role: str = "operator") -> tuple[User, str]:
         with self.session_factory() as db:
@@ -66,6 +107,7 @@ class Phase6AuthTests(unittest.TestCase):
                 "password": "StrongPass1!",
                 "emergency_contact_name": "Emergency Contact",
                 "emergency_contact_phone": "+14155552672",
+                "emergency_contact_consent": True,
                 "role": "admin",
             },
         )
@@ -87,6 +129,7 @@ class Phase6AuthTests(unittest.TestCase):
             self.assertEqual(user.phone_number, "+14155552671")
             self.assertEqual(user.emergency_contact_name, "Emergency Contact")
             self.assertEqual(user.emergency_contact_phone, "+14155552672")
+            self.assertTrue(user.emergency_contact_consent)
         login = self.client.post(
             "/api/v1/auth/login",
             headers={"Origin": "http://localhost:54092"},
@@ -108,18 +151,20 @@ class Phase6AuthTests(unittest.TestCase):
         self.assertIn(logout.status_code, {200, 204})
 
     def test_invalid_password_is_rejected(self) -> None:
+        password = "weak"
         response = self.client.post(
             "/api/v1/auth/register",
             json={
                 "full_name": "Weak Password",
                 "phone_number": "+14155552671",
                 "email": "weak@example.com",
-                "password": "weak",
+                "password": password,
                 "emergency_contact_name": "Emergency Contact",
                 "emergency_contact_phone": "+14155552672",
             },
         )
         self.assertEqual(response.status_code, 422)
+        self.assertNotIn(password, response.text)
 
     def test_password_over_bcrypt_limit_is_rejected_without_truncation(self) -> None:
         response = self.client.post(
@@ -212,12 +257,143 @@ class Phase6AuthTests(unittest.TestCase):
             json={"email": user.email, "password": password},
         )
         token = login.json()["access_token"]
+        headers = {"authorization": f"Bearer {token}"}
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/hospitals/applications",
+                headers=headers,
+            ).status_code,
+            403,
+        )
         response = self.client.post(
             "/api/v1/incidents/1/ambulance-assignments",
-            headers={"authorization": f"Bearer {token}"},
+            headers=headers,
             json={"ambulance_id": 1, "approved_by_user_id": user.id},
         )
         self.assertEqual(response.status_code, 403)
+
+    def test_bootstrap_creates_admin_that_can_login_and_access_admin_route(self) -> None:
+        response = self.bootstrap_admin()
+
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual(body["role"], "admin")
+        self.assertTrue(body["is_active"])
+        self.assertNotIn("password", body)
+        self.assertNotIn("password_hash", body)
+        self.assertNotIn("access_token", body)
+        self.assertNotIn("StrongAdminPass1!", response.text)
+
+        login = self.client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "first-admin@example.com",
+                "password": "StrongAdminPass1!",
+            },
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        token = login.json()["access_token"]
+        admin_headers = {"authorization": f"Bearer {token}"}
+        me = self.client.get("/api/v1/auth/me", headers=admin_headers)
+        self.assertEqual(me.status_code, 200, me.text)
+        self.assertEqual(me.json()["role"], "admin")
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/hospitals/applications",
+                headers=admin_headers,
+            ).status_code,
+            200,
+        )
+
+        with self.session_factory() as db:
+            admins = db.scalars(
+                select(User).where(User.role == "admin", User.is_active.is_(True))
+            ).all()
+            self.assertEqual(len(admins), 1)
+            self.assertNotEqual(admins[0].password_hash, "StrongAdminPass1!")
+
+    def test_bootstrap_rejects_invalid_key(self) -> None:
+        response = self.bootstrap_admin(key="incorrect-bootstrap-key")
+
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("incorrect-bootstrap-key", response.text)
+        self.assertNotIn("StrongAdminPass1!", response.text)
+        with self.session_factory() as db:
+            self.assertEqual(
+                db.scalar(select(User.id).where(User.role == "admin")),
+                None,
+            )
+
+    def test_bootstrap_rejects_weak_password_without_echoing_it(self) -> None:
+        password = "weak"
+        response = self.bootstrap_admin(password=password)
+
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn(password, response.text)
+        self.assertNotIn(self.bootstrap_key, response.text)
+
+    def test_bootstrap_rejects_invalid_email_without_echoing_password(self) -> None:
+        password = "StrongAdminPass1!"
+        response = self.bootstrap_admin(email="not-an-email", password=password)
+
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn(password, response.text)
+
+    def test_bootstrap_is_disabled_when_environment_key_is_unset(self) -> None:
+        os.environ.pop("ADMIN_BOOTSTRAP_KEY", None)
+        get_settings.cache_clear()
+        try:
+            response = self.bootstrap_admin()
+        finally:
+            os.environ["ADMIN_BOOTSTRAP_KEY"] = self.bootstrap_key
+            get_settings.cache_clear()
+
+        self.assertEqual(response.status_code, 404)
+        with self.session_factory() as db:
+            self.assertEqual(
+                db.scalar(select(User.id).where(User.role == "admin")),
+                None,
+            )
+
+    def test_bootstrap_rejects_when_an_active_admin_exists(self) -> None:
+        self.create_user("admin")
+
+        response = self.bootstrap_admin(email="second-admin@example.com")
+
+        self.assertEqual(response.status_code, 409)
+        with self.session_factory() as db:
+            admins = db.scalars(select(User).where(User.role == "admin")).all()
+            self.assertEqual(len(admins), 1)
+
+    def test_bootstrap_does_not_promote_an_existing_user(self) -> None:
+        existing, _ = self.create_user("operator")
+
+        response = self.bootstrap_admin(email=existing.email)
+
+        self.assertEqual(response.status_code, 409)
+        with self.session_factory() as db:
+            stored_user = db.get(User, existing.id)
+            self.assertIsNotNone(stored_user)
+            self.assertEqual(stored_user.role, "operator")
+
+    def test_concurrent_bootstrap_requests_create_only_one_admin(self) -> None:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(
+                executor.map(
+                    lambda email: self.bootstrap_admin(email=email),
+                    ("concurrent-one@example.com", "concurrent-two@example.com"),
+                )
+            )
+
+        self.assertEqual(
+            sorted(response.status_code for response in responses),
+            [201, 409],
+        )
+        with self.session_factory() as db:
+            admins = db.scalars(
+                select(User).where(User.role == "admin", User.is_active.is_(True))
+            ).all()
+            self.assertEqual(len(admins), 1)
 
     def test_operator_can_access_only_incidents_they_reported(self) -> None:
         owner, owner_password = self.create_user()

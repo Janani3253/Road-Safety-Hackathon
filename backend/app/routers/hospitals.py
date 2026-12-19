@@ -1,22 +1,37 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.auth import hash_password, require_roles
 from app.database.session import get_db
 from app.models.hospital import Hospital
+from app.models.hospital_application import HospitalApplication
 from app.models.user import User
 from app.schemas.auth import UserRead
 from app.schemas.hospitals import (
     HospitalAccountCreate,
+    HospitalApplicationCreate,
+    HospitalApplicationRead,
+    HospitalApplicationReceipt,
+    HospitalApplicationRejection,
+    DemoAmbulanceCreate,
+    HospitalAmbulanceAssignmentCreate,
+    HospitalAmbulanceRead,
     HospitalOperationsOverview,
     HospitalOperationalUpdate,
+    HospitalVerificationUpdate,
     HospitalRead,
     HospitalRequestRead,
     HospitalRequestResponse,
 )
 from app.services.hospital_requests import (
+    advance_demo_tracking,
     acknowledge_hospital_request,
+    assign_hospital_request_ambulance,
+    create_demo_ambulance,
     get_hospital_operations,
     respond_to_hospital_request,
     update_hospital_operations,
@@ -35,6 +50,204 @@ def _hospital_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
 
+@router.post(
+    "/applications",
+    response_model=HospitalApplicationReceipt,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def submit_hospital_application_endpoint(
+    payload: HospitalApplicationCreate,
+    db: Session = Depends(get_db),
+) -> HospitalApplicationReceipt:
+    email = str(payload.email).lower()
+    if db.scalar(select(User.id).where(User.email == email)) is not None or db.scalar(
+        select(HospitalApplication.id).where(HospitalApplication.email == email)
+    ) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account or application already exists for this email",
+        )
+    application = HospitalApplication(
+        hospital_name=payload.hospital_name,
+        registration_license_id=payload.registration_license_id,
+        address=payload.address,
+        city=payload.city,
+        state=payload.state,
+        postal_code=payload.postal_code,
+        phone=payload.phone,
+        emergency_department_phone=payload.emergency_department_phone,
+        administrator_name=payload.administrator_name,
+        email=email,
+        password_hash=hash_password(payload.password),
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        facilities=payload.facilities,
+        reported_ambulance_count=payload.reported_ambulance_count,
+        emergency_department_status=payload.emergency_department_status,
+    )
+    db.add(application)
+    try:
+        commit_session(db)
+    except PersistenceConflict:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account or application already exists for this email",
+        ) from None
+    db.refresh(application)
+    return HospitalApplicationReceipt(
+        application_id=application.id,
+        status="pending_verification",
+    )
+
+
+@router.get(
+    "/applications",
+    response_model=list[HospitalApplicationRead],
+)
+def list_hospital_applications_endpoint(
+    limit: int = Query(default=100, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("admin")),
+) -> list[HospitalApplicationRead]:
+    applications = db.scalars(
+        select(HospitalApplication)
+        .order_by(HospitalApplication.created_at, HospitalApplication.id)
+        .limit(limit)
+    )
+    return [
+        HospitalApplicationRead.model_validate(application)
+        for application in applications
+    ]
+
+
+@router.post(
+    "/applications/{application_id}/approve",
+    response_model=UserRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def approve_hospital_application_endpoint(
+    application_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    reviewer: User = Depends(require_roles("admin")),
+) -> UserRead:
+    application = db.scalar(
+        select(HospitalApplication)
+        .where(HospitalApplication.id == application_id)
+        .with_for_update()
+    )
+    if application is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Hospital application not found",
+        )
+    if application.status != "pending_verification":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only pending hospital applications can be approved",
+        )
+    if application.password_hash is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Application credentials are unavailable",
+        )
+    if db.scalar(select(User.id).where(User.email == application.email)) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account already exists for this email",
+        )
+
+    password_hash = application.password_hash
+    hospital = Hospital(
+        name=application.hospital_name,
+        registration_license_id=application.registration_license_id,
+        address=application.address,
+        city=application.city,
+        state=application.state,
+        postal_code=application.postal_code,
+        phone=application.phone,
+        emergency_department_phone=application.emergency_department_phone,
+        reported_ambulance_count=application.reported_ambulance_count,
+        latitude=application.latitude,
+        longitude=application.longitude,
+        facilities=application.facilities or None,
+        emergency_department_status=application.emergency_department_status,
+        is_verified=False,
+        status="active",
+    )
+    try:
+        db.add(hospital)
+        db.flush()
+        user = User(
+            full_name=application.administrator_name,
+            email=application.email,
+            phone_number=application.phone,
+            password_hash=password_hash,
+            role="hospital",
+            hospital_id=hospital.id,
+            is_active=True,
+        )
+        db.add(user)
+        application.status = "approved"
+        application.password_hash = None
+        application.reviewed_by_user_id = reviewer.id
+        application.reviewed_at = datetime.now(UTC)
+        commit_session(db)
+    except PersistenceConflict:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Could not approve this hospital application",
+        ) from None
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Could not approve this hospital application",
+        ) from None
+    db.refresh(user)
+    return UserRead.model_validate(user)
+
+
+@router.post(
+    "/applications/{application_id}/reject",
+    response_model=HospitalApplicationRead,
+)
+def reject_hospital_application_endpoint(
+    payload: HospitalApplicationRejection,
+    application_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    reviewer: User = Depends(require_roles("admin")),
+) -> HospitalApplicationRead:
+    application = db.scalar(
+        select(HospitalApplication)
+        .where(HospitalApplication.id == application_id)
+        .with_for_update()
+    )
+    if application is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Hospital application not found",
+        )
+    if application.status != "pending_verification":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only pending hospital applications can be rejected",
+        )
+    application.status = "rejected"
+    application.password_hash = None
+    application.reviewed_by_user_id = reviewer.id
+    application.reviewed_at = datetime.now(UTC)
+    application.review_note = payload.review_note
+    try:
+        commit_session(db)
+    except PersistenceConflict:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Could not reject this hospital application",
+        ) from None
+    db.refresh(application)
+    return HospitalApplicationRead.model_validate(application)
+
+
 @router.get("", response_model=list[HospitalRead])
 def hospital_directory_endpoint(
     db: Session = Depends(get_db),
@@ -42,6 +255,28 @@ def hospital_directory_endpoint(
 ) -> list[HospitalRead]:
     hospitals = db.scalars(select(Hospital).order_by(Hospital.name, Hospital.id))
     return [HospitalRead.model_validate(hospital) for hospital in hospitals]
+
+
+@router.patch("/{hospital_id}/verification", response_model=HospitalRead)
+def set_hospital_verification_endpoint(
+    payload: HospitalVerificationUpdate,
+    hospital_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("admin")),
+) -> HospitalRead:
+    hospital = db.scalar(
+        select(Hospital).where(Hospital.id == hospital_id).with_for_update()
+    )
+    if hospital is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Hospital not found",
+        )
+    hospital.is_verified = payload.is_verified
+    hospital.updated_at = datetime.now(UTC)
+    commit_session(db)
+    db.refresh(hospital)
+    return HospitalRead.model_validate(hospital)
 
 
 @router.post(
@@ -133,6 +368,22 @@ async def update_hospital_operations_endpoint(
         raise _hospital_error(exc) from exc
 
 
+@router.post(
+    "/me/demo-ambulances",
+    response_model=HospitalAmbulanceRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_demo_ambulance_endpoint(
+    payload: DemoAmbulanceCreate,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_roles("hospital")),
+) -> HospitalAmbulanceRead:
+    try:
+        return create_demo_ambulance(db, actor, payload)
+    except (CoordinationConflict, CoordinationNotFound) as exc:
+        raise _hospital_error(exc) from exc
+
+
 @router.get("/me/requests", response_model=HospitalOperationsOverview)
 def hospital_requests_endpoint(
     limit: int = Query(default=100, ge=1, le=100),
@@ -141,6 +392,32 @@ def hospital_requests_endpoint(
 ) -> HospitalOperationsOverview:
     try:
         return get_hospital_operations(db, actor, limit)
+    except (CoordinationConflict, CoordinationNotFound) as exc:
+        raise _hospital_error(exc) from exc
+
+
+@router.post(
+    "/me/requests/{request_id}/demo-tracking/step",
+    response_model=HospitalRequestRead,
+)
+async def advance_demo_tracking_endpoint(
+    request_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_roles("hospital")),
+) -> HospitalRequestRead:
+    try:
+        request = advance_demo_tracking(db, request_id, actor)
+        await manager.broadcast(
+            {
+                "type": "demo.tracking.updated",
+                "incident_id": request.incident_id,
+                "hospital_request_id": request.id,
+                "hospital_id": actor.hospital_id,
+                "status": request.assignment_status,
+            },
+            hospital_id=actor.hospital_id,
+        )
+        return request
     except (CoordinationConflict, CoordinationNotFound) as exc:
         raise _hospital_error(exc) from exc
 
@@ -196,6 +473,34 @@ async def respond_to_hospital_request_endpoint(
                 "hospital_request_id": request.id,
                 "hospital_id": actor.hospital_id,
                 "status": request.status,
+            },
+            hospital_id=actor.hospital_id,
+        )
+        return request
+    except (CoordinationConflict, CoordinationNotFound) as exc:
+        raise _hospital_error(exc) from exc
+
+
+@router.post(
+    "/me/requests/{request_id}/ambulance",
+    response_model=HospitalRequestRead,
+)
+async def assign_hospital_ambulance_endpoint(
+    payload: HospitalAmbulanceAssignmentCreate,
+    request_id: int = Path(gt=0),
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_roles("hospital")),
+) -> HospitalRequestRead:
+    try:
+        request = assign_hospital_request_ambulance(
+            db, request_id, payload.ambulance_id, actor
+        )
+        await manager.broadcast(
+            {
+                "type": "coordination.updated",
+                "incident_id": request.incident_id,
+                "resource": "hospital_ambulance_assignment",
+                "hospital_id": actor.hospital_id,
             },
             hospital_id=actor.hospital_id,
         )

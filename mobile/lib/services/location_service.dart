@@ -17,6 +17,8 @@ abstract interface class LocationPlatform {
   Future<bool> isServiceEnabled();
   Future<DeviceLocationPermission> checkPermission();
   Future<DeviceLocationPermission> requestPermission();
+  Future<bool> hasBackgroundPermission();
+  Future<bool> openAppSettings();
   Future<LocationFix> getCurrentFix();
 }
 
@@ -31,6 +33,13 @@ class GeolocatorLocationPlatform implements LocationPlatform {
   @override
   Future<DeviceLocationPermission> requestPermission() async =>
       _mapPermission(await Geolocator.requestPermission());
+
+  @override
+  Future<bool> hasBackgroundPermission() async =>
+      await Geolocator.checkPermission() == LocationPermission.always;
+
+  @override
+  Future<bool> openAppSettings() => Geolocator.openAppSettings();
 
   @override
   Future<LocationFix> getCurrentFix() async {
@@ -85,6 +94,14 @@ class LocationService {
         LocationAvailability.permissionDeniedForever,
     };
   }
+
+  Future<bool> hasBackgroundPermission() =>
+      _platform.hasBackgroundPermission();
+
+  Future<DeviceLocationPermission> requestForegroundPermission() =>
+      _platform.requestPermission();
+
+  Future<bool> openAppSettings() => _platform.openAppSettings();
 
   Future<LocationFix> requestCurrentFix() async {
     if (!await _platform.isServiceEnabled()) {

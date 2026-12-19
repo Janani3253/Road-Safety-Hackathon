@@ -10,7 +10,9 @@ BACKEND_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 class Settings(BaseSettings):
     database_url: SecretStr | None = None
     backend_port: int = 8000
-    incident_verification_timeout_minutes: int = Field(default=5, ge=1, le=1440)
+    incident_verification_timeout_seconds: int = Field(default=60, ge=60, le=60)
+    background_worker_poll_seconds: int = Field(default=2, ge=1, le=30)
+    demo_mode_enabled: bool = False
     ambulance_max_location_age_minutes: int = Field(default=15, ge=1, le=1440)
     ambulance_max_distance_km: float = Field(default=100, gt=0, le=1000)
     hospital_max_distance_km: float = Field(default=150, gt=0, le=2000)
@@ -27,6 +29,7 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr | None = None
     jwt_algorithm: str = "HS256"
     jwt_access_token_minutes: int = Field(default=60, ge=5, le=1440)
+    admin_bootstrap_key: SecretStr | None = None
     google_maps_api_key: SecretStr | None = None
     google_places_api_key: SecretStr | None = None
     google_routes_api_key: SecretStr | None = None
@@ -35,6 +38,8 @@ class Settings(BaseSettings):
     telephony_account_sid: SecretStr | None = None
     telephony_from_number: SecretStr | None = None
     telephony_webhook_secret: SecretStr | None = None
+    sms_provider: str = "mock"
+    sms_webhook_base_url: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=BACKEND_ENV_FILE,
@@ -49,6 +54,25 @@ class Settings(BaseSettings):
         if not origins:
             raise ValueError("At least one CORS origin must be configured")
         return ",".join(origins)
+
+    @field_validator("sms_provider")
+    @classmethod
+    def validate_sms_provider(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"mock", "twilio"}:
+            raise ValueError("SMS_PROVIDER must be either 'mock' or 'twilio'")
+        return normalized
+
+    @field_validator("admin_bootstrap_key")
+    @classmethod
+    def validate_admin_bootstrap_key(
+        cls, value: SecretStr | None
+    ) -> SecretStr | None:
+        if value is None or not value.get_secret_value().strip():
+            return None
+        if len(value.get_secret_value()) < 32:
+            raise ValueError("ADMIN_BOOTSTRAP_KEY must be at least 32 characters")
+        return value
 
     @model_validator(mode="after")
     def validate_matching_weights(self) -> "Settings":

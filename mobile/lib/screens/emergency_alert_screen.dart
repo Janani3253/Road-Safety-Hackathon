@@ -31,6 +31,7 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
   Timer? _countdownTimer;
   int _remainingSeconds = 0;
   bool _countdownExpired = false;
+  bool _countdownReady = false;
   bool _actionInProgress = false;
   String? _actionError;
   DateTime? _pausedAt;
@@ -45,13 +46,33 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
         .clamp(0, 3600)
         .toInt();
     widget.workflow.start();
-    _resumeCountdown();
+    unawaited(_prepareCountdown());
+  }
+
+  Future<void> _prepareCountdown() async {
+    await widget.workflow.reportPreparation;
+    if (!mounted) return;
+    final workflow = widget.workflow;
+    if (workflow.incidentId != null &&
+        workflow.verificationStatus == 'pending' &&
+        widget.countdownDuration == null) {
+      final deadline = workflow.verificationExpiresAt;
+      if (deadline != null) {
+        _remainingSeconds = deadline.toUtc().difference(_now.toUtc()).inSeconds
+            .clamp(0, 3600)
+            .toInt();
+      }
+    }
+    _countdownReady = workflow.incidentId != null &&
+        workflow.verificationStatus == 'pending';
+    if (_countdownReady) _resumeCountdown();
+    setState(() {});
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _resumeCountdown();
+      if (_countdownReady) _resumeCountdown();
       widget.workflow.resumeStatusPolling();
       unawaited(widget.workflow.refreshServerStatus());
     } else {
@@ -159,17 +180,54 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
   }
 
   Future<void> _requestHelp() async {
+    if (_actionInProgress) return;
     setState(() {
       _actionInProgress = true;
       _actionError = null;
     });
+    String? feedback;
     try {
       await widget.workflow.requestHelp();
+      if (widget.workflow.verificationStatus == 'confirmed') {
+        feedback = _confirmationFeedback();
+      }
     } on Exception catch (error) {
       _actionError = widget.workflow.actionError ?? error.toString();
+      feedback = _actionError;
     }
     if (!mounted) return;
     setState(() => _actionInProgress = false);
+    if (feedback != null) {
+      final messenger = ScaffoldMessenger.of(context);
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(feedback),
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(seconds: 6),
+          ),
+        );
+    }
+  }
+
+  String _confirmationFeedback() {
+    final workflow = widget.workflow;
+    if (workflow.coordinationSyncError != null) {
+      return 'Help request confirmed. Hospital coordination could not be '
+          'refreshed: ${workflow.coordinationSyncError}';
+    }
+    if (workflow.syncError != null) {
+      return 'Help request confirmed, but the latest incident status could '
+          'not be refreshed: ${workflow.syncError}';
+    }
+    final requestCount = workflow.hospitalRequests.length;
+    if (requestCount == 0) {
+      return 'Help request confirmed. No eligible verified hospital request '
+          'is currently available; dispatcher follow-up may be needed.';
+    }
+    return 'Help request confirmed. $requestCount hospital coordination '
+        'request${requestCount == 1 ? '' : 's'} created.';
   }
 
   @override
@@ -271,10 +329,15 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
                       incidentId: workflow.incidentId!,
                       status: workflow.backendStatus,
                       verificationStatus: workflow.verificationStatus,
+                      autoEscalatedAt: workflow.autoEscalatedAt,
                       lastSyncedAt: workflow.lastSyncedAt,
                       syncError: workflow.syncError,
                       coordinationSyncError: workflow.coordinationSyncError,
                       hospitalRequests: workflow.hospitalRequests,
+                      incidentLatitude: workflow.incidentLatitude,
+                      incidentLongitude: workflow.incidentLongitude,
+                      smsDeliveries: workflow.smsDeliveries,
+                      smsDeliveryError: workflow.smsDeliveryError,
                       selectedHospitalId: workflow.selectedHospitalId,
                       ambulanceId: workflow.ambulanceId,
                       ambulanceStatus: workflow.ambulanceStatus,
@@ -289,6 +352,19 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
                     const Text(
                       'Preparing a pending report. It will not be confirmed '
                       'unless you request help.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: RescueColors.secondaryText,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                  if (workflow.isConfirming) ...[
+                    const SizedBox(height: 10),
+                    const LinearProgressIndicator(),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Sending your help request and refreshing coordination status…',
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         color: RescueColors.secondaryText,
@@ -326,7 +402,8 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
                       workflow.status != DetectionRecordStatus.cancelled)
                     const _MessageCard(
                       message: 'No response recorded. Silence is not '
-                          'confirmation; any submitted report remains pending.',
+                          'confirmed on this device. The backend will escalate '
+                          'at its own deadline if the server report is still pending.',
                       color: RescueColors.amber,
                     ),
                   if (workflow.status == DetectionRecordStatus.cancelled)
@@ -340,10 +417,35 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
                           : RescueColors.amber,
                     ),
                   if (workflow.status == DetectionRecordStatus.confirmed)
-                    const _MessageCard(
-                      message: 'Emergency request confirmed with the backend. '
-                          'No emergency call was placed.',
+                    _MessageCard(
+                      message: workflow.autoEscalatedAt != null
+                          ? 'The server automatically escalated this report '
+                              'after no response. This is not a human assessment; '
+                              'no emergency call was placed.'
+                          : 'Emergency request confirmed with the backend. '
+                              'No emergency call was placed.',
                       color: RescueColors.red,
+                    ),
+                  if (workflow.status == DetectionRecordStatus.confirmed &&
+                      workflow.coordinationSyncError != null)
+                    _MessageCard(
+                      message: 'Incident confirmed, but hospital coordination '
+                          'could not be refreshed: '
+                          '${workflow.coordinationSyncError}',
+                      color: RescueColors.amber,
+                    )
+                  else if (workflow.status == DetectionRecordStatus.confirmed &&
+                      workflow.hospitalRequests.isEmpty)
+                    const _MessageCard(
+                      message: 'No eligible verified hospital request is '
+                          'currently available. Dispatcher follow-up may be needed.',
+                      color: RescueColors.amber,
+                    )
+                  else if (workflow.status == DetectionRecordStatus.confirmed)
+                    _MessageCard(
+                      message: '${workflow.hospitalRequests.length} hospital '
+                          'coordination request(s) created. Review their status below.',
+                      color: RescueColors.safeText,
                     ),
                   if (workflow.status == DetectionRecordStatus.expired)
                     const _MessageCard(
@@ -371,14 +473,16 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
                           ),
                           const SizedBox(height: 3),
                           Text(
-                            '$_remainingSeconds',
+                            _countdownReady ? '$_remainingSeconds' : '—',
                             style: theme.textTheme.displayMedium?.copyWith(
                               color: RescueColors.amber,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
-                          const Text(
-                            'seconds',
+                          Text(
+                            _countdownReady
+                                ? 'seconds'
+                                : 'waiting for the server report',
                             style: TextStyle(
                               color: RescueColors.safeText,
                               fontSize: 11,
@@ -418,18 +522,32 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen>
                         foregroundColor: Colors.white,
                       ),
                       onPressed: _actionInProgress ||
+                              workflow.isConfirming ||
                               workflow.status ==
                                   DetectionRecordStatus.cancelled ||
                               workflow.status ==
                                   DetectionRecordStatus.confirmed ||
+                              workflow.verificationStatus == 'confirmed' ||
                               workflow.status == DetectionRecordStatus.expired
                           ? null
                           : _requestHelp,
-                      icon: const Icon(Icons.sos_rounded),
+                      icon: _actionInProgress || workflow.isConfirming
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.sos_rounded),
                       label: Text(
-                        _actionInProgress
-                            ? 'Please wait…'
-                            : 'Request Emergency Help',
+                        workflow.status == DetectionRecordStatus.confirmed ||
+                                workflow.verificationStatus == 'confirmed'
+                            ? 'Help request confirmed'
+                            : _actionInProgress || workflow.isConfirming
+                                ? 'Sending help request…'
+                                : 'I Need Help',
                         style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                     ),

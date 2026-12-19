@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rescuelpulse_ai/models/detection_history_record.dart';
@@ -43,7 +45,76 @@ void main() {
     expect(find.textContaining('No response recorded.'), findsOneWidget);
     expect(workflow.status, DetectionRecordStatus.unanswered);
     expect(api.confirmRequests, 0);
-    expect(find.text('Request Emergency Help'), findsOneWidget);
+    expect(find.text('I Need Help'), findsOneWidget);
+    workflow.dispose();
+  });
+
+  testWidgets(
+      'help confirmation shows progress, blocks duplicate taps, and updates status',
+      (tester) async {
+    tester.view.physicalSize = const Size(900, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = FakeIncidentApi();
+    final gate = Completer<void>();
+    api.confirmGate = gate;
+    final workflow = EmergencyWorkflow(
+      event: testDetection(),
+      api: api,
+      locationService: LocationService(platform: FakeLocationPlatform()),
+      historyStore: MemoryDetectionHistoryStore(),
+      outboxStore: MemoryIncidentOutboxStore(),
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: EmergencyAlertScreen(workflow: workflow)),
+    );
+    await workflow.reportPreparation;
+
+    await tester.tap(find.text('I Need Help'));
+    await tester.pump();
+    expect(find.text('Sending help request…'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    await tester.tap(find.text('Sending help request…'));
+    expect(api.confirmRequests, 1);
+
+    gate.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('Help request confirmed'), findsOneWidget);
+    expect(find.textContaining('No eligible verified hospital request'),
+        findsWidgets);
+    expect(api.confirmRequests, 1);
+    workflow.dispose();
+  });
+
+  testWidgets('confirmation failure is displayed in the alert screen',
+      (tester) async {
+    tester.view.physicalSize = const Size(900, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = FakeIncidentApi()
+      ..confirmError = Exception('connection unavailable');
+    final workflow = EmergencyWorkflow(
+      event: testDetection(),
+      api: api,
+      locationService: LocationService(platform: FakeLocationPlatform()),
+      historyStore: MemoryDetectionHistoryStore(),
+      outboxStore: MemoryIncidentOutboxStore(),
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: EmergencyAlertScreen(workflow: workflow)),
+    );
+    await workflow.reportPreparation;
+
+    await tester.tap(find.text('I Need Help'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.textContaining('connection unavailable'), findsWidgets);
+    expect(find.text('Help request confirmed'), findsNothing);
     workflow.dispose();
   });
 

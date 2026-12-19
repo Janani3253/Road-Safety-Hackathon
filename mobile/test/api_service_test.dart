@@ -63,6 +63,8 @@ void main() {
           'status': 'verification_pending',
           'verification_status': 'pending',
           'verification_expires_at': '2026-12-16T23:00:00Z',
+          'latitude': '12.4145500',
+          'longitude': '78.2797100',
         }),
         201,
         headers: {'content-type': 'application/json'},
@@ -123,6 +125,33 @@ void main() {
     api.close();
   });
 
+  test('confirmation API errors retain backend detail for user feedback',
+      () async {
+    final api = ApiService(
+      client: MockClient(
+        (_) async => http.Response(
+          '{"detail":"Hospital matching could not complete"}',
+          500,
+          headers: {'content-type': 'application/json'},
+        ),
+      ),
+    );
+
+    await expectLater(
+      api.confirmIncident(27),
+      throwsA(
+        isA<ApiException>()
+            .having((error) => error.statusCode, 'statusCode', 500)
+            .having(
+              (error) => error.detail,
+              'detail',
+              'Hospital matching could not complete',
+            ),
+      ),
+    );
+    api.close();
+  });
+
   test('incident status lookup uses the authenticated detail endpoint',
       () async {
     final paths = <String>[];
@@ -137,7 +166,9 @@ void main() {
             200,
           );
         }
-        return http.Response('{"id":27,"status":"verified","verification_status":"confirmed"}', 200);
+        return http.Response(
+            '{"id":27,"status":"verified","verification_status":"confirmed"}',
+            200);
       }),
     );
 
@@ -146,11 +177,114 @@ void main() {
     expect(paths, [
       '/api/v1/incidents/27',
       '/api/v1/incidents/27/coordination',
+      '/api/v1/sms/incidents/27/delivery-status',
     ]);
     expect(snapshot.status, 'verified');
     expect(snapshot.verificationStatus, 'confirmed');
+    expect(snapshot.incidentLatitude, isNull);
+    expect(snapshot.incidentLongitude, isNull);
     expect(snapshot.hospitalRequests, isEmpty);
     api.close();
+  });
+
+  test('incident status parses the backend Decimal coordinate response shape',
+      () async {
+    final api = ApiService(
+      accessToken: 'test-token',
+      client: MockClient((request) async {
+        if (request.url.path.endsWith('/coordination')) {
+          return http.Response(
+            '{"assignments":[],"hospital_calls":[],"timeline":[],"hospital_requests":[]}',
+            200,
+          );
+        }
+        if (request.url.path.endsWith('/delivery-status')) {
+          return http.Response('[]', 200);
+        }
+        return http.Response(
+          '{"id":8,"status":"verification_pending",'
+          '"verification_status":"pending",'
+          '"latitude":"12.4145500","longitude":"78.2797100"}',
+          200,
+        );
+      }),
+    );
+
+    final snapshot = await api.getIncidentStatus(8);
+
+    expect(snapshot.incidentLatitude, 12.41455);
+    expect(snapshot.incidentLongitude, 78.27971);
+    api.close();
+  });
+
+  test('confirmation parses Decimal coordinates in the backend response',
+      () async {
+    final api = ApiService(
+      client: MockClient(
+        (_) async => http.Response(
+          '{"id":8,"status":"verified","verification_status":"confirmed",'
+          '"latitude":"12.4145500","longitude":"78.2797100"}',
+          200,
+        ),
+      ),
+    );
+
+    final snapshot = await api.confirmIncident(8);
+
+    expect(snapshot.incidentLatitude, 12.41455);
+    expect(snapshot.incidentLongitude, 78.27971);
+    api.close();
+  });
+
+  test('incident status accepts explicit null optional coordinates', () async {
+    final api = ApiService(
+      client: MockClient((request) async {
+        if (request.url.path.endsWith('/coordination')) {
+          return http.Response(
+            '{"assignments":[],"hospital_calls":[],"timeline":[],"hospital_requests":[]}',
+            200,
+          );
+        }
+        if (request.url.path.endsWith('/delivery-status')) {
+          return http.Response('[]', 200);
+        }
+        return http.Response(
+          '{"id":8,"status":"verification_pending",'
+          '"verification_status":"pending","latitude":null,"longitude":null}',
+          200,
+        );
+      }),
+    );
+
+    final snapshot = await api.getIncidentStatus(8);
+
+    expect(snapshot.incidentLatitude, isNull);
+    expect(snapshot.incidentLongitude, isNull);
+    api.close();
+  });
+
+  test('incident status rejects malformed or out-of-range coordinates',
+      () async {
+    for (final coordinates in [
+      '"latitude":"not-a-coordinate","longitude":78.27971',
+      '"latitude":91,"longitude":78.27971',
+    ]) {
+      final api = ApiService(
+        client: MockClient(
+          (_) async => http.Response(
+            '{"id":8,"status":"verification_pending",'
+            '"verification_status":"pending",$coordinates}',
+            200,
+          ),
+        ),
+      );
+
+      await expectLater(
+        api.getIncidentStatus(8),
+        throwsA(isA<FormatException>()),
+      );
+      api.close();
+    }
   });
 
   test('incident status includes server-confirmed hospital response states',
@@ -173,6 +307,12 @@ void main() {
                   'hospital_id': 14,
                   'hospital_name': 'Verified Hospital',
                   'status': 'accepted',
+                  'assigned_ambulance': 'DEMO-AMB-01',
+                  'assignment_status': 'en_route',
+                  'demo_tracking': true,
+                  'assigned_ambulance_latitude': 12.98,
+                  'assigned_ambulance_longitude': 77.59,
+                  'distance_to_incident_km': 1.24,
                 },
               ],
             }),
@@ -180,7 +320,8 @@ void main() {
           );
         }
         return http.Response(
-          '{"id":27,"status":"hospital_assigned","verification_status":"confirmed"}',
+          '{"id":27,"status":"hospital_assigned","verification_status":"confirmed",'
+          '"auto_escalated_at":"2026-12-19T12:01:00Z"}',
           200,
         );
       }),
@@ -190,9 +331,19 @@ void main() {
 
     expect(snapshot.hospitalRequests.single.hospitalName, 'Verified Hospital');
     expect(snapshot.hospitalRequests.single.status, 'accepted');
+    expect(snapshot.hospitalRequests.single.demoTracking, isTrue);
+    expect(snapshot.hospitalRequests.single.assignedAmbulance, 'DEMO-AMB-01');
+    expect(snapshot.hospitalRequests.single.assignmentStatus, 'en_route');
+    expect(snapshot.hospitalRequests.single.ambulanceLatitude, 12.98);
+    expect(snapshot.hospitalRequests.single.ambulanceLongitude, 77.59);
+    expect(snapshot.hospitalRequests.single.distanceToIncidentKm, 1.24);
     expect(snapshot.selectedHospitalId, 14);
     expect(snapshot.ambulanceId, 9);
     expect(snapshot.ambulanceStatus, 'assigned');
+    expect(
+      snapshot.autoEscalatedAt,
+      DateTime.parse('2026-12-19T12:01:00Z'),
+    );
     expect(snapshot.coordinationError, isNull);
     api.close();
   });

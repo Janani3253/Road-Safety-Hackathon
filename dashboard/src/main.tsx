@@ -42,7 +42,9 @@ function ProtectedRoute() {
 function RoleRoute({ roles }: { roles: Array<"admin" | "dispatcher" | "operator" | "hospital"> }) {
   const auth = useAuth();
   if (!auth.user) return <main className="login-shell"><p role="status">Checking account…</p></main>;
-  if (!roles.includes(auth.user.role)) return <Navigate to="/access-denied" replace />;
+  if (!roles.includes(auth.user.role)) {
+    return <Navigate to={auth.user.role === "hospital" ? "/hospital" : "/access-denied"} replace />;
+  }
   return <Outlet />;
 }
 

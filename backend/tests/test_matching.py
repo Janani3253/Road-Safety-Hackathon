@@ -17,6 +17,7 @@ from app.models.hospital import Hospital
 from app.models.incident import Incident
 from app.models.victim_assessment import VictimAssessment
 from app.core.auth import get_current_user
+from app.core.config import get_settings
 from app.models.user import User
 
 
@@ -83,11 +84,13 @@ class MatchingApiTests(unittest.TestCase):
         verification_status: str = "confirmed",
         latitude: float | None = 12.9716,
         longitude: float | None = 77.5946,
+        notes: str | None = None,
     ) -> int:
         with self.session_factory() as db:
             incident = Incident(
                 status=status,
                 verification_status=verification_status,
+                notes=notes,
                 latitude=latitude,
                 longitude=longitude,
                 victim_count=2,
@@ -125,6 +128,7 @@ class MatchingApiTests(unittest.TestCase):
         name: str,
         *,
         status: str = "active",
+        verified: bool = True,
         readiness: str | None = "ready",
         latitude: float | None = 12.9716,
         longitude: float | None = 77.5946,
@@ -135,6 +139,7 @@ class MatchingApiTests(unittest.TestCase):
             hospital = Hospital(
                 name=name,
                 status=status,
+                is_verified=verified,
                 emergency_department_status=readiness,
                 latitude=latitude,
                 longitude=longitude,
@@ -146,6 +151,17 @@ class MatchingApiTests(unittest.TestCase):
                 ),
             )
             db.add(hospital)
+            db.flush()
+            db.add(
+                User(
+                    full_name=f"{name} Responder",
+                    email=f"hospital-{hospital.id}@example.test",
+                    password_hash="unused",
+                    role="hospital",
+                    hospital_id=hospital.id,
+                    is_active=True,
+                )
+            )
             db.commit()
             return hospital.id
 
@@ -325,6 +341,30 @@ class MatchingApiTests(unittest.TestCase):
         self.assertGreater(recommendations[0]["score"], recommendations[1]["score"])
         self.assertEqual(recommendations[1]["emergency_department_status"], "limited")
 
+    def test_unverified_hospital_is_excluded_from_automatic_recommendations(self) -> None:
+        incident_id = self.add_incident()
+        verified_id = self.add_hospital("Verified", verified=True)
+        unverified_id = self.add_hospital("Unverified", verified=False)
+
+        response = self.client.get(
+            f"/api/v1/incidents/{incident_id}/hospital-recommendations"
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(
+            [hospital["id"] for hospital in payload["recommendations"]],
+            [verified_id],
+        )
+        excluded = next(
+            candidate
+            for candidate in payload["excluded_candidates"]
+            if candidate["id"] == unverified_id
+        )
+        self.assertTrue(
+            any("not been explicitly verified" in reason for reason in excluded["reasons"])
+        )
+
     def test_missing_assessment_and_unknown_hospital_information_are_explicit(self) -> None:
         incident_id = self.add_incident()
         self.add_hospital("Unknown Readiness", readiness=None)
@@ -434,6 +474,55 @@ class MatchingApiTests(unittest.TestCase):
         self.assertEqual(len(payload["ambulance_recommendations"]), 1)
         self.assertEqual(len(payload["hospital_recommendations"]), 1)
         self.assertIn("does not dispatch", payload["disclaimer"])
+
+    def test_demo_candidates_are_isolated_to_enabled_demo_incidents(self) -> None:
+        incident_id = self.add_incident(notes="[DEMO ONLY] matching isolation")
+        ambulance_id = self.add_ambulance(
+            "DEMO-AMB-ISOLATION",
+            location_updated_at=self.now,
+        )
+        hospital_id = self.add_hospital(
+            "DEMO ONLY - Matching Test Hospital",
+            facilities=["emergency_department"],
+        )
+        safe_settings = get_settings().model_copy(update={"demo_mode_enabled": False})
+        demo_settings = get_settings().model_copy(update={"demo_mode_enabled": True})
+
+        with patch("app.services.matching.get_settings", return_value=safe_settings):
+            disabled = self.client.get(
+                f"/api/v1/incidents/{incident_id}/rescue-recommendations"
+            )
+        self.assertEqual(disabled.status_code, 200, disabled.text)
+        self.assertEqual(disabled.json()["ambulance_recommendations"], [])
+        self.assertEqual(disabled.json()["hospital_recommendations"], [])
+        self.assertTrue(
+            any(
+                "DEMO ambulances are excluded" in item["reasons"][0]
+                for item in disabled.json()["excluded_ambulances"]
+                if item["id"] == ambulance_id
+            )
+        )
+        self.assertTrue(
+            any(
+                "DEMO hospitals are excluded" in item["reasons"][0]
+                for item in disabled.json()["excluded_hospitals"]
+                if item["id"] == hospital_id
+            )
+        )
+
+        with patch("app.services.matching.get_settings", return_value=demo_settings):
+            enabled = self.client.get(
+                f"/api/v1/incidents/{incident_id}/rescue-recommendations"
+            )
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        self.assertEqual(
+            [item["id"] for item in enabled.json()["ambulance_recommendations"]],
+            [ambulance_id],
+        )
+        self.assertEqual(
+            [item["id"] for item in enabled.json()["hospital_recommendations"]],
+            [hospital_id],
+        )
 
 
 if __name__ == "__main__":
