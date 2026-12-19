@@ -422,6 +422,76 @@ class Phase8HospitalResponseTests(unittest.TestCase):
         )
         self.assertEqual(invalid_question.status_code, 422)
 
+    def test_hospital_rejection_and_information_request_are_recorded(self) -> None:
+        hospital_reject = self.create_hospital("Rejecting Hospital")
+        hospital_question = self.create_hospital("Clarifying Hospital")
+        reject_user = self.create_user("hospital", hospital_id=hospital_reject.id)
+        question_user = self.create_user("hospital", hospital_id=hospital_question.id)
+        dispatcher = self.create_user("dispatcher")
+        incident = self.create_incident()
+        requests = (
+            (
+                hospital_reject,
+                reject_user,
+                {
+                    "decision": "rejected",
+                    "response_reason": "No verified emergency capacity reported.",
+                },
+                "rejected",
+            ),
+            (
+                hospital_question,
+                question_user,
+                {
+                    "decision": "information_requested",
+                    "information_request": "Please confirm the reported victim count.",
+                },
+                "information_requested",
+            ),
+        )
+
+        for hospital, user, payload, expected_status in requests:
+            created = self.client.post(
+                f"/api/v1/incidents/{incident.id}/hospital-requests",
+                headers=self.token_headers(dispatcher),
+                json={"hospital_id": hospital.id},
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+            request_id = created.json()["id"]
+            headers = self.token_headers(user)
+            acknowledged = self.client.post(
+                f"/api/v1/hospitals/me/requests/{request_id}/acknowledge",
+                headers=headers,
+            )
+            self.assertEqual(acknowledged.status_code, 200, acknowledged.text)
+            response = self.client.post(
+                f"/api/v1/hospitals/me/requests/{request_id}/response",
+                headers=headers,
+                json=payload,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], expected_status)
+            self.assertIsNotNone(response.json()["responded_at"])
+
+        overview = self.client.get(
+            f"/api/v1/incidents/{incident.id}/coordination",
+            headers=self.token_headers(dispatcher),
+        )
+        self.assertEqual(overview.status_code, 200, overview.text)
+        response_by_hospital = {
+            request["hospital_id"]: request for request in overview.json()["hospital_requests"]
+        }
+        rejected = response_by_hospital[hospital_reject.id]
+        clarification = response_by_hospital[hospital_question.id]
+        self.assertEqual(
+            rejected["response_reason"],
+            "No verified emergency capacity reported.",
+        )
+        self.assertEqual(
+            clarification["information_request"],
+            "Please confirm the reported victim count.",
+        )
+
 
 class ConnectionManagerAudienceTests(unittest.IsolatedAsyncioTestCase):
     async def test_hospital_events_are_not_broadcast_to_other_hospitals_or_operators(self):
